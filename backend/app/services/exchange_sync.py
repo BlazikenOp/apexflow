@@ -15,6 +15,7 @@ import pandas as pd
 import yfinance as yf
 
 from app.db.database import get_connection, init_db
+from app.services.eod_cache import clear_eod_cache, warm_eod_cache
 from app.services.iv_engine import (
     extract_daily_benchmark_ivs,
     prune_and_export_iv_history,
@@ -66,6 +67,7 @@ _SYNC_STATE_LOCK = threading.Lock()
 _SYNC_LOCK = threading.Lock()
 _SYNC_IN_PROGRESS = False
 _LAST_SYNC_COMPLETED_MONO: float | None = None
+_LAST_SYNC_SUCCEEDED: bool | None = None
 
 
 @dataclass
@@ -86,6 +88,11 @@ class SyncSummary:
 def is_sync_running() -> bool:
     with _SYNC_STATE_LOCK:
         return _SYNC_IN_PROGRESS
+
+
+def get_last_sync_succeeded() -> bool | None:
+    with _SYNC_STATE_LOCK:
+        return _LAST_SYNC_SUCCEEDED
 
 
 def has_market_data() -> bool:
@@ -1036,7 +1043,10 @@ def _update_sync_meta(market_date: str, data_mode: str, status_msg: str) -> None
 def run_reserved_sync() -> SyncSummary | None:
     """Execute full sync after caller has already reserved the sync slot."""
     try:
-        return _run_full_sync_impl()
+        summary = _run_full_sync_impl()
+        if summary is not None:
+            warm_eod_cache()
+        return summary
     except Exception:
         logger.exception("Background exchange sync failed")
         return None
@@ -1078,7 +1088,8 @@ def run_full_sync() -> SyncSummary:
 
 def _run_full_sync_impl() -> SyncSummary:
     """Locked worker implementation for full NSE + BSE EOD ingestion."""
-    global _SYNC_IN_PROGRESS, _LAST_SYNC_COMPLETED_MONO
+    global _SYNC_IN_PROGRESS, _LAST_SYNC_COMPLETED_MONO, _LAST_SYNC_SUCCEEDED
+    succeeded = False
     with _SYNC_LOCK:
         try:
             init_db()
@@ -1129,6 +1140,8 @@ def _run_full_sync_impl() -> SyncSummary:
                 status_msg += f" | warnings={'; '.join(warnings)}"
 
             _update_sync_meta(market_date_str, "live", status_msg)
+            clear_eod_cache()
+            succeeded = True
 
             return SyncSummary(
                 market_date=market_date_str,
@@ -1146,4 +1159,6 @@ def _run_full_sync_impl() -> SyncSummary:
         finally:
             with _SYNC_STATE_LOCK:
                 _SYNC_IN_PROGRESS = False
-                _LAST_SYNC_COMPLETED_MONO = time.monotonic()
+                _LAST_SYNC_SUCCEEDED = succeeded
+                if succeeded:
+                    _LAST_SYNC_COMPLETED_MONO = time.monotonic()

@@ -12,9 +12,11 @@ import { MarketHeatmapTab } from "./components/MarketHeatmapTab";
 import { IntradayMarketPulseTab } from "./components/intraday/IntradayMarketPulseTab";
 import { LiquidityScannerTab } from "./components/intraday/LiquidityScannerTab";
 import {
+  clearFrontendEodCache,
   fetchHealth,
   fetchIntradayPulse,
   fetchSyncStatus,
+  prefetchRemainingEodTabs,
   triggerSync,
   type HealthStatus,
   type IntradayPulseResponse,
@@ -45,6 +47,10 @@ export function App() {
   const coldWaitingRef = useRef(false);
   const workspaceRef = useRef<WorkspaceMode>("eod");
   workspaceRef.current = workspace;
+  const eodTabRef = useRef<EodSubTab>("smart-money");
+  eodTabRef.current = eodTab;
+  const selectedFoSymbolRef = useRef<string>("NIFTY");
+  selectedFoSymbolRef.current = selectedFoSymbol;
 
   const clearHealthTimers = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -190,6 +196,18 @@ export function App() {
     setWorkspace("eod");
   }, []);
 
+  const handleSmartMoneyLoaded = useCallback(() => {
+    prefetchRemainingEodTabs("smart-money", selectedFoSymbolRef.current);
+  }, []);
+
+  const handleRegimeRadarLoaded = useCallback(() => {
+    prefetchRemainingEodTabs("regime-radar", selectedFoSymbolRef.current);
+  }, []);
+
+  const handleHeatmapLoaded = useCallback(() => {
+    prefetchRemainingEodTabs("market-heatmap", selectedFoSymbolRef.current);
+  }, []);
+
   const handleSyncData = useCallback(async () => {
     if (syncing) return;
     setSyncing(true);
@@ -202,8 +220,19 @@ export function App() {
         await new Promise((r) => setTimeout(r, 2000));
         const st = await fetchSyncStatus();
         if (!st.syncing) {
-          await checkHealth();
-          setRefreshKey((k) => k + 1);
+          if (st.last_sync_ok !== false) {
+            clearFrontendEodCache();
+            await checkHealth();
+            setRefreshKey((k) => k + 1);
+            if (workspaceRef.current !== "eod") {
+              prefetchRemainingEodTabs(
+                eodTabRef.current,
+                selectedFoSymbolRef.current
+              );
+            }
+          } else {
+            await checkHealth();
+          }
           break;
         }
       }
@@ -272,17 +301,20 @@ export function App() {
             <SmartMoneyTab
               key={`sm-${refreshKey}`}
               onOpenInOIRadar={handleOpenInOIRadar}
+              onDataLoaded={handleSmartMoneyLoaded}
             />
           ) : eodTab === "regime-radar" ? (
             <RegimeRadarTab
               key={`rr-${refreshKey}`}
               selectedSymbol={selectedFoSymbol}
               onSelectSymbol={setSelectedFoSymbol}
+              onDataLoaded={handleRegimeRadarLoaded}
             />
           ) : (
             <MarketHeatmapTab
               key={`mh-${refreshKey}`}
               onOpenInOIRadar={handleOpenInOIRadar}
+              onDataLoaded={handleHeatmapLoaded}
             />
           )
         ) : intradayTab === "market-pulse" ? (

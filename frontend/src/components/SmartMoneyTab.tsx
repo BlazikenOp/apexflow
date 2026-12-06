@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   fetchDeliverySpikes,
   fetchFIIHistory,
@@ -19,9 +19,15 @@ import { StockDetailDrawer } from "./StockDetailDrawer";
 
 interface SmartMoneyTabProps {
   onOpenInOIRadar: (symbol: string) => void;
+  onDataLoaded?: () => void;
 }
 
-export function SmartMoneyTab({ onOpenInOIRadar }: SmartMoneyTabProps) {
+export function SmartMoneyTab({
+  onOpenInOIRadar,
+  onDataLoaded,
+}: SmartMoneyTabProps) {
+  const onDataLoadedRef = useRef(onDataLoaded);
+  onDataLoadedRef.current = onDataLoaded;
   const [participants, setParticipants] = useState<ParticipantPosition[]>([]);
   const [foBreadth, setFoBreadth] = useState<FOMarketBreadth | null>(null);
   const [fiiHistory, setFiiHistory] = useState<FIIHistoryPoint[]>([]);
@@ -55,6 +61,9 @@ export function SmartMoneyTab({ onOpenInOIRadar }: SmartMoneyTabProps) {
         setSectors(rRes.sectors);
         setBenchmark(rRes.benchmark);
         setNiftyCoveragePct(rRes.nifty_coverage_pct);
+        if (!controller.signal.aborted) {
+          onDataLoadedRef.current?.();
+        }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
           return;

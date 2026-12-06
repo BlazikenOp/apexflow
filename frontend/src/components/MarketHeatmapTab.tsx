@@ -12,6 +12,7 @@ import { StockDetailDrawer } from "./StockDetailDrawer";
 
 interface MarketHeatmapTabProps {
   onOpenInOIRadar: (symbol: string) => void;
+  onDataLoaded?: () => void;
 }
 
 type HeatmapMode = "buildup" | "price" | "iv";
@@ -96,7 +97,12 @@ const BEARISH_ACTIONS: { key: ActiveBuildupKey; label: string; dotColor: string;
   },
 ];
 
-export function MarketHeatmapTab({ onOpenInOIRadar }: MarketHeatmapTabProps) {
+export function MarketHeatmapTab({
+  onOpenInOIRadar,
+  onDataLoaded,
+}: MarketHeatmapTabProps) {
+  const onDataLoadedRef = useRef(onDataLoaded);
+  onDataLoadedRef.current = onDataLoaded;
   const [data, setData] = useState<FOHeatmapResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -122,6 +128,9 @@ export function MarketHeatmapTab({ onOpenInOIRadar }: MarketHeatmapTabProps) {
       try {
         const res = await fetchFOHeatmap(controller.signal);
         setData(res);
+        if (!controller.signal.aborted) {
+          onDataLoadedRef.current?.();
+        }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
           return;

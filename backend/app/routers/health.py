@@ -2,7 +2,7 @@ from fastapi import APIRouter
 
 from app.models.health import HealthResponse
 from app.services.analytics import get_health_status
-from app.services.exchange_sync import is_sync_running
+from app.services.exchange_sync import get_last_sync_succeeded, is_sync_running
 
 router = APIRouter(prefix="/api", tags=["health"])
 
@@ -20,6 +20,7 @@ async def get_sync_status() -> dict[str, object]:
     health = get_health_status()
     return {
         "syncing": is_sync_running(),
+        "last_sync_ok": get_last_sync_succeeded(),
         "market_date": health.market_date,
         "data_mode": health.data_mode,
     }

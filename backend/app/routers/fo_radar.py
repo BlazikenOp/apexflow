@@ -7,46 +7,46 @@ from app.models.fo_radar import (
     RegimeFilterResponse,
     TopSetupsResponse,
 )
-from app.services.analytics import (
-    get_fo_symbols,
-    get_indices_pulse,
-    get_oi_radar,
-    get_regime_filtered_stocks,
-    get_top_setups,
-    is_valid_symbol,
+from app.services.analytics import is_valid_symbol
+from app.services.eod_cache import (
+    cached_fo_symbols,
+    cached_indices_pulse,
+    cached_oi_radar,
+    cached_regime_filter,
+    cached_top_setups,
 )
 
 router = APIRouter(prefix="/api/fo", tags=["fo-radar"])
 
 
 @router.get("/symbols", response_model=FOSymbolsResponse)
-async def list_fo_symbols() -> FOSymbolsResponse:
+def list_fo_symbols() -> FOSymbolsResponse:
     """Return grouped index and active F&O stock symbols with regime tags."""
-    return get_fo_symbols()
+    return cached_fo_symbols()
 
 
 @router.get("/regime-filter", response_model=RegimeFilterResponse)
-async def filter_by_regime(
+def filter_by_regime(
     regime: str = Query(default="ALL", description="ALL, TRENDING, CHOPPY, or PINNING")
 ) -> RegimeFilterResponse:
     """Return F&O stocks filtered by market regime classification."""
-    return get_regime_filtered_stocks(regime)
+    return cached_regime_filter(regime)
 
 
 @router.get("/indices-pulse", response_model=IndicesPulseResponse)
-async def list_indices_pulse() -> IndicesPulseResponse:
+def list_indices_pulse() -> IndicesPulseResponse:
     """Return compact summary metrics for all 6 F&O indices."""
-    return get_indices_pulse()
+    return cached_indices_pulse()
 
 
 @router.get("/top-setups", response_model=TopSetupsResponse)
-async def list_top_setups() -> TopSetupsResponse:
+def list_top_setups() -> TopSetupsResponse:
     """Return top 4 ranked F&O stock setups across the universe."""
-    return get_top_setups()
+    return cached_top_setups()
 
 
 @router.get("/oi-radar", response_model=OIRadarResponse)
-async def fetch_oi_radar(
+def fetch_oi_radar(
     symbol: str = Query(default="NIFTY", description="Index or F&O stock symbol"),
     expiry: str = Query(
         default="nearest",
@@ -58,4 +58,4 @@ async def fetch_oi_radar(
         raise HTTPException(
             status_code=404, detail=f"Unsupported F&O symbol: {symbol}"
         )
-    return get_oi_radar(symbol=symbol, expiry=expiry)
+    return cached_oi_radar(symbol=symbol, expiry=expiry)

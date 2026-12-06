@@ -8,10 +8,13 @@ from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from app.db.database import init_db
 from app.routers import fo_radar, health, intraday, smart_money, stocks, sync
+from app.services.eod_cache import trigger_eod_cache_warmup
 from app.services.exchange_sync import (
+    has_market_data,
     scheduled_sync_job,
     trigger_initial_sync_if_needed,
 )
@@ -36,9 +39,12 @@ def _parse_allowed_origins(raw: str, frontend_url: str = "") -> list[str]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize SQLite schema, kick off non-blocking cold-start sync if needed, and schedule 19:00 IST EOD sync."""
+    """Initialize SQLite schema, kick off non-blocking cold-start sync or EOD warmup, and schedule 19:00 IST EOD sync."""
     init_db()
-    trigger_initial_sync_if_needed()
+    if has_market_data():
+        trigger_eod_cache_warmup()
+    else:
+        trigger_initial_sync_if_needed()
 
     ist_tz = ZoneInfo("Asia/Kolkata")
     scheduler = BackgroundScheduler(timezone=ist_tz)
@@ -77,6 +83,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,

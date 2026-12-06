@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchFOSymbols,
   fetchIndicesPulse,
@@ -20,6 +20,7 @@ import { TopSetupsStrip } from "./fo-radar/TopSetupsStrip";
 interface RegimeRadarTabProps {
   selectedSymbol: string;
   onSelectSymbol: (symbol: string) => void;
+  onDataLoaded?: () => void;
 }
 
 type StripMode = "indices" | "setups";
@@ -49,7 +50,10 @@ function getDefaultStrikeBounds(res: OIRadarResponse): {
 export function RegimeRadarTab({
   selectedSymbol,
   onSelectSymbol,
+  onDataLoaded,
 }: RegimeRadarTabProps) {
+  const onDataLoadedRef = useRef(onDataLoaded);
+  onDataLoadedRef.current = onDataLoaded;
   const [stripMode, setStripMode] = useState<StripMode>("indices");
 
   const [stocks, setStocks] = useState<string[]>([]);
@@ -96,6 +100,9 @@ export function RegimeRadarTab({
         setStockRegimes(symRes.stock_regimes ?? []);
         setIndicesPulse(pulseRes.indices);
         setTopSetups(setupsRes.setups);
+        if (!controller.signal.aborted) {
+          onDataLoadedRef.current?.();
+        }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
           return;

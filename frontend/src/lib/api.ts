@@ -416,8 +416,79 @@ export interface SyncTriggerResponse {
 
 export interface SyncStatusResponse {
   syncing: boolean;
+  last_sync_ok?: boolean | null;
   market_date: string;
   data_mode: string;
+}
+
+let eodCacheEpoch = 0;
+const eodResponseCache = new Map<string, unknown>();
+const eodInFlightCache = new Map<string, Promise<unknown>>();
+
+export function clearFrontendEodCache(): void {
+  eodCacheEpoch += 1;
+  eodResponseCache.clear();
+  eodInFlightCache.clear();
+}
+
+export function getFrontendEodCacheSize(): number {
+  return eodResponseCache.size;
+}
+
+function withAbortSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+function eodFetch<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const key = path.startsWith("/") ? path : `/${path}`;
+  if (eodResponseCache.has(key)) {
+    return withAbortSignal(
+      Promise.resolve(eodResponseCache.get(key) as T),
+      signal
+    );
+  }
+
+  let pending = eodInFlightCache.get(key) as Promise<T> | undefined;
+  if (!pending) {
+    const startEpoch = eodCacheEpoch;
+    pending = apiFetch<T>(key)
+      .then((data) => {
+        if (eodCacheEpoch === startEpoch) {
+          eodResponseCache.set(key, data);
+        }
+        return data;
+      })
+      .finally(() => {
+        if (eodInFlightCache.get(key) === pending) {
+          eodInFlightCache.delete(key);
+        }
+      });
+    eodInFlightCache.set(key, pending);
+  }
+
+  return withAbortSignal(pending, signal);
 }
 
 export function fetchHealth(signal?: AbortSignal): Promise<HealthStatus> {
@@ -437,35 +508,32 @@ export function fetchSyncStatus(
 export function fetchParticipants(
   signal?: AbortSignal
 ): Promise<ParticipantsResponse> {
-  return apiFetch<ParticipantsResponse>("/api/smart-money/participants", {
-    signal,
-  });
+  return eodFetch<ParticipantsResponse>("/api/smart-money/participants", signal);
 }
 
 export function fetchDeliverySpikes(
   signal?: AbortSignal
 ): Promise<DeliverySpikesResponse> {
-  return apiFetch<DeliverySpikesResponse>("/api/smart-money/delivery-spikes", {
-    signal,
-  });
+  return eodFetch<DeliverySpikesResponse>(
+    "/api/smart-money/delivery-spikes",
+    signal
+  );
 }
 
 export function fetchSectorRRG(
   signal?: AbortSignal
 ): Promise<SectorRRGResponse> {
-  return apiFetch<SectorRRGResponse>("/api/smart-money/sector-rrg", {
-    signal,
-  });
+  return eodFetch<SectorRRGResponse>("/api/smart-money/sector-rrg", signal);
 }
 
 export function fetchSectorStocks(
   sector: string,
   signal?: AbortSignal
 ): Promise<SectorStocksResponse> {
-  const params = new URLSearchParams({ sector });
-  return apiFetch<SectorStocksResponse>(
+  const params = new URLSearchParams({ sector: sector.trim().toUpperCase() });
+  return eodFetch<SectorStocksResponse>(
     `/api/smart-money/sector-stocks?${params.toString()}`,
-    { signal }
+    signal
   );
 }
 
@@ -474,24 +542,22 @@ export function fetchFIIHistory(
   signal?: AbortSignal
 ): Promise<FIIHistoryResponse> {
   const params = new URLSearchParams({ days: String(days) });
-  return apiFetch<FIIHistoryResponse>(
+  return eodFetch<FIIHistoryResponse>(
     `/api/smart-money/fii-history?${params.toString()}`,
-    { signal }
+    signal
   );
 }
 
 export function fetchFOHeatmap(
   signal?: AbortSignal
 ): Promise<FOHeatmapResponse> {
-  return apiFetch<FOHeatmapResponse>("/api/smart-money/fo-heatmap", {
-    signal,
-  });
+  return eodFetch<FOHeatmapResponse>("/api/smart-money/fo-heatmap", signal);
 }
 
 export function fetchFOSymbols(
   signal?: AbortSignal
 ): Promise<FOSymbolsResponse> {
-  return apiFetch<FOSymbolsResponse>("/api/fo/symbols", { signal });
+  return eodFetch<FOSymbolsResponse>("/api/fo/symbols", signal);
 }
 
 export function fetchOIRadar(
@@ -499,22 +565,61 @@ export function fetchOIRadar(
   expiry: ExpiryCycle,
   signal?: AbortSignal
 ): Promise<OIRadarResponse> {
-  const params = new URLSearchParams({ symbol, expiry });
-  return apiFetch<OIRadarResponse>(`/api/fo/oi-radar?${params.toString()}`, {
-    signal,
+  const params = new URLSearchParams({
+    symbol: symbol.trim().toUpperCase(),
+    expiry: expiry.trim().toLowerCase(),
   });
+  return eodFetch<OIRadarResponse>(
+    `/api/fo/oi-radar?${params.toString()}`,
+    signal
+  );
 }
 
 export function fetchTopSetups(
   signal?: AbortSignal
 ): Promise<TopSetupsResponse> {
-  return apiFetch<TopSetupsResponse>("/api/fo/top-setups", { signal });
+  return eodFetch<TopSetupsResponse>("/api/fo/top-setups", signal);
 }
 
 export function fetchIndicesPulse(
   signal?: AbortSignal
 ): Promise<IndicesPulseResponse> {
-  return apiFetch<IndicesPulseResponse>("/api/fo/indices-pulse", { signal });
+  return eodFetch<IndicesPulseResponse>("/api/fo/indices-pulse", signal);
+}
+
+export function prefetchRemainingEodTabs(
+  activeTab: "smart-money" | "regime-radar" | "market-heatmap",
+  foSymbol = "NIFTY"
+): void {
+  const tasks: Promise<unknown>[] = [];
+
+  if (activeTab !== "smart-money") {
+    tasks.push(
+      fetchParticipants(),
+      fetchFIIHistory(20),
+      fetchDeliverySpikes(),
+      fetchSectorRRG()
+    );
+  }
+
+  if (activeTab !== "regime-radar") {
+    tasks.push(
+      fetchFOSymbols(),
+      fetchIndicesPulse(),
+      fetchTopSetups(),
+      fetchOIRadar(foSymbol, "nearest")
+    );
+  }
+
+  if (activeTab !== "market-heatmap") {
+    tasks.push(fetchFOHeatmap());
+  }
+
+  for (const task of tasks) {
+    void task.catch(() => {
+      // Background prefetch failures are intentionally suppressed until user opens tab
+    });
+  }
 }
 
 export function fetchStockDetail(
