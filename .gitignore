@@ -1,0 +1,36 @@
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+
+# SQLite runtime artifacts
+# Note: backend/data/apexflow.db is ~21.34 MB after VACUUM and excluded by default to keep Git history lean.
+# backend/data/iv_history_seed.csv.gz stays tracked. Force-add apexflow.db only if shipping a seed DB snapshot.
+*.db-wal
+*.db-shm
+*.db-journal
+backend/data/*.db
