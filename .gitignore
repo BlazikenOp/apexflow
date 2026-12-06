@@ -34,3 +34,4 @@ Thumbs.db
 *.db-shm
 *.db-journal
 backend/data/*.db
+.agent/
