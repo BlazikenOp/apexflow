@@ -21,6 +21,13 @@ _CACHE_TTL_SEC = 900.0
 _CACHE: dict[str, tuple[float, StockDetailResponse]] = {}
 
 
+def clear_stock_detail_cache() -> int:
+    """Clear cached stock detail payloads after an EOD sync or DB reload."""
+    cleared = len(_CACHE)
+    _CACHE.clear()
+    return cleared
+
+
 def _safe_float(val: Any) -> float | None:
     try:
         if val is None or pd.isna(val):

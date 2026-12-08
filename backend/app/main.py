@@ -6,12 +6,13 @@ from zoneinfo import ZoneInfo
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
-from app.db.database import init_db
+from app.db.database import init_db, pull_release_db_if_needed
 from app.routers import fo_radar, health, intraday, smart_money, stocks, sync
+from app.services.analytics import get_expected_latest_eod_date
 from app.services.eod_cache import trigger_eod_cache_warmup
 from app.services.exchange_sync import (
     has_market_data,
@@ -39,8 +40,10 @@ def _parse_allowed_origins(raw: str, frontend_url: str = "") -> list[str]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize SQLite schema, kick off non-blocking cold-start sync or EOD warmup, and schedule 19:00 IST EOD sync."""
+    """Initialize SQLite, pull latest release snapshot if stale before cache warmup, and start scheduler."""
     init_db()
+    expected_eod = get_expected_latest_eod_date().isoformat()
+    pull_release_db_if_needed(expected_market_date=expected_eod, timeout_sec=10.0)
     if has_market_data():
         trigger_eod_cache_warmup()
     else:
@@ -92,6 +95,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_api_no_cache_headers(request: Request, call_next):
+    """Prevent stale proxy/browser caching on dynamic market data API routes."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 app.include_router(health.router)
 app.include_router(smart_money.router)

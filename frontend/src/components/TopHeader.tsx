@@ -7,7 +7,7 @@ export type EodSubTab = "smart-money" | "regime-radar" | "market-heatmap";
 export type IntradaySubTab = "market-pulse" | "liquidity-scanner";
 export type ApiConnectionState = "connecting" | "connected" | "error";
 
-interface TopHeaderProps {
+export interface TopHeaderProps {
   workspace: WorkspaceMode;
   onWorkspaceChange: (ws: WorkspaceMode) => void;
   eodTab: EodSubTab;
@@ -22,6 +22,152 @@ interface TopHeaderProps {
   intradayData: IntradayPulseResponse | null;
   intradayRefreshing: boolean;
   onRefreshIntraday: () => void;
+  now?: Date;
+}
+
+const FIXED_NSE_HOLIDAYS_MMDD = new Set([
+  "01-26",
+  "05-01",
+  "08-15",
+  "10-02",
+  "12-25",
+]);
+
+function isTradingDayUtc(utcDate: Date): boolean {
+  const dow = utcDate.getUTCDay();
+  if (dow === 0 || dow === 6) return false;
+  const mm = String(utcDate.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(utcDate.getUTCDate()).padStart(2, "0");
+  return !FIXED_NSE_HOLIDAYS_MMDD.has(`${mm}-${dd}`);
+}
+
+function parseIsoUtc(dateStr: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!m) return null;
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+}
+
+function formatUtcIso(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function getExpectedLatestEodDateIst(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+  const get = (type: string) =>
+    parts.find((p) => p.type === type)?.value ?? "00";
+  const todayIso = `${get("year")}-${get("month")}-${get("day")}`;
+  const hour = Number(get("hour")) % 24;
+  const minute = Number(get("minute"));
+  const mins = hour * 60 + minute;
+
+  const cursor = parseIsoUtc(todayIso) ?? new Date();
+  if (isTradingDayUtc(cursor) && mins >= 19 * 60 + 30) {
+    return formatUtcIso(cursor);
+  }
+  for (let i = 0; i < 14; i++) {
+    cursor.setUTCDate(cursor.getUTCDate() - 1);
+    if (isTradingDayUtc(cursor)) {
+      return formatUtcIso(cursor);
+    }
+  }
+  return todayIso;
+}
+
+export function countTradingSessionsBehind(
+  marketDateStr: string,
+  expectedDateStr: string
+): number {
+  const cur = parseIsoUtc(marketDateStr);
+  const exp = parseIsoUtc(expectedDateStr);
+  if (!cur || !exp) return 1;
+  if (cur.getTime() >= exp.getTime()) return 0;
+
+  let behind = 0;
+  const probe = new Date(cur.getTime());
+  for (let i = 0; i < 90; i++) {
+    probe.setUTCDate(probe.getUTCDate() + 1);
+    if (probe.getTime() > exp.getTime()) break;
+    if (isTradingDayUtc(probe)) {
+      behind += 1;
+    }
+  }
+  return behind;
+}
+
+export interface EodBadgeMeta {
+  label: "UPDATED" | "STALE" | "MOCK";
+  isCurrent: boolean;
+  sessionsBehind: number;
+  expectedDate: string;
+  tooltip: string;
+}
+
+export function getEodBadgeMeta(
+  health: HealthStatus,
+  now: Date = new Date()
+): EodBadgeMeta {
+  const expectedDate =
+    health.expected_market_date ?? getExpectedLatestEodDateIst(now);
+  if (health.data_mode !== "live") {
+    return {
+      label: "MOCK",
+      isCurrent: false,
+      sessionsBehind: 0,
+      expectedDate,
+      tooltip: "Connected in mock fallback mode (no live EOD sync).",
+    };
+  }
+
+  const clientBehind = countTradingSessionsBehind(
+    health.market_date,
+    expectedDate
+  );
+  const sessionsBehind =
+    typeof health.sessions_behind === "number"
+      ? Math.max(clientBehind, health.sessions_behind)
+      : clientBehind;
+  const isStale =
+    health.eod_status === "STALE" || sessionsBehind > 0;
+
+  const lastAttemptTxt = health.last_sync_attempt_ist
+    ? ` · Last sync attempt: ${health.last_sync_attempt_ist}`
+    : "";
+  const errTxt = health.last_sync_error
+    ? ` · Error: ${health.last_sync_error}`
+    : "";
+
+  if (!isStale) {
+    return {
+      label: "UPDATED",
+      isCurrent: true,
+      sessionsBehind: 0,
+      expectedDate,
+      tooltip: `EOD data current through ${health.market_date}${lastAttemptTxt}`,
+    };
+  }
+
+  const countLabel =
+    sessionsBehind === 1
+      ? "1 trading session behind"
+      : `${Math.max(1, sessionsBehind)} trading sessions behind`;
+  return {
+    label: "STALE",
+    isCurrent: false,
+    sessionsBehind: Math.max(1, sessionsBehind),
+    expectedDate,
+    tooltip: `EOD data stale: ${countLabel} (expected ${expectedDate})${lastAttemptTxt}${errTxt}`,
+  };
 }
 
 const EOD_TABS: { id: EodSubTab; label: string }[] = [
@@ -50,11 +196,17 @@ export function TopHeader({
   intradayData,
   intradayRefreshing,
   onRefreshIntraday,
+  now,
 }: TopHeaderProps) {
-  const isLive = health?.data_mode === "live";
+  const eodBadge = health ? getEodBadgeMeta(health, now) : null;
   const effectiveMarketStatus =
     intradayData?.market_status ?? health?.market_status ?? "CLOSED";
-  const isMarketOpen = effectiveMarketStatus === "OPEN";
+  const effectiveSessionState =
+    intradayData?.session_state ??
+    health?.session_state ??
+    (effectiveMarketStatus === "OPEN" ? "LIVE" : "LAST_SESSION");
+  const isMarketOpen = effectiveSessionState === "LIVE";
+  const isSettling = effectiveSessionState === "SETTLING";
   const intradaySessionDate =
     intradayData?.session_date ?? health?.market_date ?? "--";
 
@@ -274,8 +426,8 @@ export function TopHeader({
                   type="button"
                   onClick={onRetryHealth}
                   title={
-                    apiState === "connected"
-                      ? `Connected (${health?.data_mode ?? "mock"} mode)`
+                    apiState === "connected" && eodBadge
+                      ? eodBadge.tooltip
                       : "Click to re-check API health"
                   }
                   className="pressable inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-full border border-[#1E2430] bg-[#0E1117] px-3 py-1 text-[11px] hover:border-[#2A3242] hover:bg-[#171B24]"
@@ -292,11 +444,11 @@ export function TopHeader({
                     </>
                   )}
 
-                  {apiState === "connected" && health && (
+                  {apiState === "connected" && health && eodBadge && (
                     <>
                       <span
                         className={`h-2 w-2 rounded-full ${
-                          isLive ? "bg-[#16A34A]" : "bg-[#D97706]"
+                          eodBadge.isCurrent ? "bg-[#16A34A]" : "bg-[#D97706]"
                         }`}
                       />
                       <span className="tabular-nums font-semibold text-[#F5F5F5]">
@@ -304,12 +456,12 @@ export function TopHeader({
                       </span>
                       <span
                         className={`hidden rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide sm:inline ${
-                          isLive
+                          eodBadge.isCurrent
                             ? "bg-[#16A34A] text-white"
                             : "bg-[#D97706] text-black"
                         }`}
                       >
-                        {health.data_mode}
+                        {eodBadge.label}
                       </span>
                     </>
                   )}
@@ -347,6 +499,11 @@ export function TopHeader({
                   <div className="inline-flex items-center gap-2 whitespace-nowrap rounded-full border border-[#166534] bg-[#07150E] px-3 py-1 text-[11px] font-semibold tabular-nums text-[#22C55E]">
                     <span className="h-2 w-2 rounded-full bg-[#22C55E] animate-pulse" />
                     <span>MARKET OPEN · 3M AUTO</span>
+                  </div>
+                ) : isSettling ? (
+                  <div className="inline-flex items-center gap-2 whitespace-nowrap rounded-full border border-[#B45309] bg-[#1B1408] px-3 py-1 text-[11px] font-semibold tabular-nums text-[#F59E0B]">
+                    <span className="h-2 w-2 rounded-full bg-[#F59E0B]" />
+                    <span>SETTLING · {intradaySessionDate}</span>
                   </div>
                 ) : (
                   <div className="inline-flex items-center gap-2 whitespace-nowrap rounded-full border border-[#2E3A4E] bg-[#0E1117] px-3 py-1 text-[11px] font-semibold tabular-nums text-[#CBD5E1]">

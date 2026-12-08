@@ -101,8 +101,12 @@ class IntradayPulseResponse(BaseModel):
     """Full intraday market pulse payload fused with settled EOD F&O levels."""
 
     market_status: Literal["OPEN", "CLOSED"]
+    session_state: Literal["LIVE", "SETTLING", "LAST_SESSION"] = "LAST_SESSION"
     session_date: str
     last_updated_ist: str
+    data_timestamp_ist: str = ""
+    fetched_at_ist: str = ""
+    price_basis: Literal["intraday_5m", "settled_close", "eod_fallback"] = "intraday_5m"
     session_elapsed_pct: float
     cache_ttl_sec: int = 180
     data_source: Literal["yfinance", "eod_fallback"] = "yfinance"

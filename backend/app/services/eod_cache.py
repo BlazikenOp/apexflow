@@ -100,6 +100,26 @@ def clear_eod_cache() -> int:
     return cleared
 
 
+def invalidate_all_caches() -> dict[str, int]:
+    """Invalidate EOD, Intraday pulse, and Stock Detail caches atomically after sync/reload."""
+    eod_cleared = clear_eod_cache()
+    from app.services.intraday import clear_intraday_cache
+    from app.services.stock_detail import clear_stock_detail_cache
+
+    clear_intraday_cache()
+    stock_cleared = clear_stock_detail_cache()
+    logger.info(
+        "Invalidated all backend caches (eod=%d, stock_detail=%d, intraday=reset)",
+        eod_cleared,
+        stock_cleared,
+    )
+    return {
+        "eod_cleared": eod_cleared,
+        "stock_detail_cleared": stock_cleared,
+        "intraday_cleared": 1,
+    }
+
+
 def get_eod_cache_stats() -> dict[str, int]:
     """Return entry count and generation for diagnostics and tests."""
     with _LOCK:

@@ -5,8 +5,9 @@ import os
 import threading
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -15,7 +16,7 @@ import pandas as pd
 import yfinance as yf
 
 from app.db.database import get_connection, init_db
-from app.services.eod_cache import clear_eod_cache, warm_eod_cache
+from app.services.eod_cache import invalidate_all_caches, warm_eod_cache
 from app.services.iv_engine import (
     extract_daily_benchmark_ivs,
     prune_and_export_iv_history,
@@ -37,9 +38,12 @@ CHROME_HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate",
+    "Connection": "keep-alive",
 }
 
-NSE_REQUEST_PAUSE_SEC = 1.6
+NSE_REQUEST_PAUSE_SEC = 1.2
+RETRYABLE_STATUS_CODES = {403, 408, 425, 429, 500, 502, 503, 504}
 
 SECTOR_TICKERS: dict[str, str] = {
     "NIFTY BANK": "^NSEBANK",
@@ -68,6 +72,8 @@ _SYNC_LOCK = threading.Lock()
 _SYNC_IN_PROGRESS = False
 _LAST_SYNC_COMPLETED_MONO: float | None = None
 _LAST_SYNC_SUCCEEDED: bool | None = None
+_LAST_SYNC_ERROR: str | None = None
+_LAST_SYNC_SUMMARY: dict[str, Any] | None = None
 
 
 @dataclass
@@ -83,6 +89,12 @@ class SyncSummary:
     bse_fo_contracts: int
     sector_rrg_rows: int
     warnings: list[str]
+    previous_date: str | None = None
+    sources_succeeded: list[str] = field(default_factory=list)
+    sources_failed: list[str] = field(default_factory=list)
+    error_summary: str | None = None
+    last_sync_attempt_ist: str = ""
+    fo_dates_synced: list[str] = field(default_factory=list)
 
 
 def is_sync_running() -> bool:
@@ -93,6 +105,16 @@ def is_sync_running() -> bool:
 def get_last_sync_succeeded() -> bool | None:
     with _SYNC_STATE_LOCK:
         return _LAST_SYNC_SUCCEEDED
+
+
+def get_last_sync_error() -> str | None:
+    with _SYNC_STATE_LOCK:
+        return _LAST_SYNC_ERROR
+
+
+def get_last_sync_summary() -> dict[str, Any] | None:
+    with _SYNC_STATE_LOCK:
+        return dict(_LAST_SYNC_SUMMARY) if _LAST_SYNC_SUMMARY else None
 
 
 def has_market_data() -> bool:
@@ -179,6 +201,95 @@ def _parse_sec_bhavdata(
     return eq_df
 
 
+def _warmup_nse_session(client: httpx.Client) -> None:
+    """Warm up NSE session cookies before hitting NSE API or archive endpoints."""
+    warmup_urls = (
+        "https://www.nseindia.com",
+        "https://www.nseindia.com/market-data/live-equity-market",
+    )
+    for url in warmup_urls:
+        try:
+            resp = client.get(url, timeout=10.0)
+            logger.info(
+                "NSE cookie warmup GET %s -> HTTP %s (cookies=%d)",
+                url,
+                resp.status_code,
+                len(client.cookies),
+            )
+            if resp.status_code == 200:
+                time.sleep(0.4)
+        except Exception as exc:
+            logger.warning("NSE cookie warmup GET %s failed: %s", url, exc)
+
+
+def _http_get_with_retry(
+    client: httpx.Client,
+    url: str,
+    label: str,
+    max_retries: int = 3,
+    extra_headers: dict[str, str] | None = None,
+    warmup_on_403: bool = False,
+) -> httpx.Response | None:
+    """GET URL with structured logging and exponential backoff for transient / WAF responses."""
+    last_exc: Exception | None = None
+    last_status: int | None = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = client.get(url, headers=extra_headers)
+            last_status = resp.status_code
+            if resp.status_code == 200:
+                logger.info(
+                    "Fetch OK [%s] url=%s status=200 bytes=%d attempt=%d",
+                    label,
+                    url,
+                    len(resp.content),
+                    attempt,
+                )
+                return resp
+            if resp.status_code in (400, 404):
+                logger.info(
+                    "Fetch MISS [%s] url=%s status=%d attempt=%d",
+                    label,
+                    url,
+                    resp.status_code,
+                    attempt,
+                )
+                return resp
+            logger.warning(
+                "Fetch RETRYABLE [%s] url=%s status=%d attempt=%d/%d",
+                label,
+                url,
+                resp.status_code,
+                attempt,
+                max_retries,
+            )
+            if resp.status_code == 403 and warmup_on_403 and attempt == 1:
+                _warmup_nse_session(client)
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(
+                "Fetch ERROR [%s] url=%s attempt=%d/%d exc=%s",
+                label,
+                url,
+                attempt,
+                max_retries,
+                exc,
+            )
+
+        if attempt < max_retries:
+            backoff = min(8.0, 1.5 * (2 ** (attempt - 1)))
+            time.sleep(backoff)
+
+    logger.error(
+        "Fetch FAILED [%s] url=%s last_status=%s last_exc=%s",
+        label,
+        url,
+        last_status,
+        last_exc,
+    )
+    return None
+
+
 def _fetch_sec_bhavdata_for_date(
     client: httpx.Client, target_date: date
 ) -> pd.DataFrame | None:
@@ -187,29 +298,93 @@ def _fetch_sec_bhavdata_for_date(
         f"https://nsearchives.nseindia.com/products/content/"
         f"sec_bhavdata_full_{ddmmyyyy}.csv"
     )
+    resp = _http_get_with_retry(
+        client,
+        url,
+        label=f"cash_delivery:{target_date.isoformat()}",
+        max_retries=3,
+        warmup_on_403=True,
+    )
+    if resp is None or resp.status_code != 200 or not resp.text:
+        return None
+    parsed = _parse_sec_bhavdata(resp.text, target_date)
+    if parsed is None or parsed.empty:
+        logger.warning(
+            "cash_delivery parse empty/date mismatch for %s (url=%s)",
+            target_date.isoformat(),
+            url,
+        )
+        return None
+    logger.info(
+        "Parsed cash_delivery [%s]: %d EQ rows",
+        target_date.isoformat(),
+        len(parsed),
+    )
+    return parsed
+
+
+def _fetch_nse_fo_dataframe(
+    client: httpx.Client, trade_date: date
+) -> pd.DataFrame | None:
+    yyyymmdd = trade_date.strftime("%Y%m%d")
+    url = (
+        f"https://nsearchives.nseindia.com/content/fo/"
+        f"BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip"
+    )
+    resp = _http_get_with_retry(
+        client,
+        url,
+        label=f"nse_fo:{trade_date.isoformat()}",
+        max_retries=3,
+        warmup_on_403=True,
+    )
+    if resp is None or resp.status_code != 200 or not resp.content:
+        return None
     try:
-        resp = client.get(url)
-        if resp.status_code != 200 or not resp.text:
-            return None
-        return _parse_sec_bhavdata(resp.text, target_date)
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            csv_name = zf.namelist()[0]
+            with zf.open(csv_name) as f:
+                df = pd.read_csv(f, low_memory=False)
+        return df
     except Exception as exc:
-        logger.debug("sec_bhavdata fetch failed for %s: %s", target_date, exc)
+        logger.error(
+            "Failed to unzip/parse NSE F&O Bhavcopy for %s (%s): %s",
+            trade_date.isoformat(),
+            url,
+            exc,
+        )
         return None
 
 
 def _find_latest_trading_day(
     client: httpx.Client, start_date: date
-) -> tuple[date, pd.DataFrame]:
-    for offset in range(0, 8):
+) -> tuple[date, pd.DataFrame, pd.DataFrame]:
+    """Locate the most recent trading day where BOTH cash delivery and NSE F&O Bhavcopy are published."""
+    for offset in range(0, 11):
         candidate = start_date - timedelta(days=offset)
         if candidate.weekday() >= 5:
             continue
-        df = _fetch_sec_bhavdata_for_date(client, candidate)
-        if df is not None and not df.empty:
-            return candidate, df
+        cash_df = _fetch_sec_bhavdata_for_date(client, candidate)
+        if cash_df is None or cash_df.empty:
+            time.sleep(NSE_REQUEST_PAUSE_SEC)
+            continue
+        time.sleep(NSE_REQUEST_PAUSE_SEC)
+        fo_df = _fetch_nse_fo_dataframe(client, candidate)
+        if fo_df is not None and not fo_df.empty:
+            logger.info(
+                "Selected latest complete NSE trading session: %s (cash=%d rows, nse_fo=%d raw rows)",
+                candidate.isoformat(),
+                len(cash_df),
+                len(fo_df),
+            )
+            return candidate, cash_df, fo_df
+        logger.warning(
+            "Cash Bhavcopy published for %s but NSE F&O Bhavcopy not available yet; checking prior session.",
+            candidate.isoformat(),
+        )
         time.sleep(NSE_REQUEST_PAUSE_SEC)
     raise RuntimeError(
-        "Could not locate a valid NSE trading day within the last 7 calendar days."
+        "Could not locate a complete NSE Cash + F&O trading session within the last 10 calendar days."
     )
 
 
@@ -287,8 +462,8 @@ def _backfill_cash_delivery(
 
 
 def _sync_participant_oi(
-    client: httpx.Client, trading_dates: list[date]
-) -> int:
+    client: httpx.Client, trading_dates: list[date], latest_date: date
+) -> tuple[int, bool]:
     with get_connection() as conn:
         existing_dates = {
             str(r["trade_date"])
@@ -317,15 +492,23 @@ def _sync_participant_oi(
         )
         time.sleep(NSE_REQUEST_PAUSE_SEC)
         try:
-            resp = client.get(url)
-            if resp.status_code != 200 or not resp.text:
+            resp = _http_get_with_retry(
+                client,
+                url,
+                label=f"participant_oi:{iso}",
+                max_retries=3,
+                warmup_on_403=True,
+            )
+            if resp is None or resp.status_code != 200 or not resp.text:
                 continue
             df = pd.read_csv(io.StringIO(resp.text), skiprows=1)
             df = _clean_dataframe(df)
             if "Client Type" not in df.columns:
+                logger.warning("Participant OI missing 'Client Type' column for %s", iso)
                 continue
             df = df[df["Client Type"].isin(["Client", "DII", "FII", "Pro"])].copy()
             if len(df) < 4:
+                logger.warning("Participant OI returned <4 rows (%d) for %s", len(df), iso)
                 continue
 
             num_cols = [
@@ -375,26 +558,32 @@ def _sync_participant_oi(
                 )
             existing_dates.add(iso)
             synced_dates += 1
+            logger.info("Stored participant_oi [%s]: %d rows", iso, len(rows))
         except Exception as exc:
             logger.warning("Participant OI failed for %s: %s", td, exc)
-    return synced_dates
+    has_latest = latest_date.isoformat() in existing_dates
+    return synced_dates, has_latest
 
 
 def _sync_fii_dii_cash(client: httpx.Client) -> int:
     try:
-        client.get("https://www.nseindia.com")
-        time.sleep(NSE_REQUEST_PAUSE_SEC)
-        resp = client.get(
+        _warmup_nse_session(client)
+        time.sleep(0.5)
+        resp = _http_get_with_retry(
+            client,
             "https://www.nseindia.com/api/fiidiiTradeReact",
-            headers={
+            label="fii_dii_cash",
+            max_retries=3,
+            extra_headers={
                 "Accept": "application/json, text/plain, */*",
                 "Referer": "https://www.nseindia.com/reports/fii-dii",
             },
+            warmup_on_403=True,
         )
-        if resp.status_code != 200:
+        if resp is None or resp.status_code != 200:
             logger.warning(
-                "fiidiiTradeReact returned HTTP %s; skipping cash flows.",
-                resp.status_code,
+                "fiidiiTradeReact unavailable (status=%s); skipping cash flows.",
+                resp.status_code if resp is not None else "error",
             )
             return 0
         payload = resp.json()
@@ -426,6 +615,7 @@ def _sync_fii_dii_cash(client: httpx.Client) -> int:
                     """,
                     rows,
                 )
+            logger.info("Stored fii_dii_cash [%s]: %d rows", rows[0][0], len(rows))
         return len(rows)
     except Exception as exc:
         logger.warning("FII/DII cash sync failed gracefully: %s", exc)
@@ -612,10 +802,14 @@ def _sync_index_spot_history(
             yyyymmdd = prev_date.strftime("%Y%m%d")
             time.sleep(NSE_REQUEST_PAUSE_SEC)
             try:
-                r_nse = client.get(
-                    f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip"
+                r_nse = _http_get_with_retry(
+                    client,
+                    f"https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip",
+                    label=f"prev_nse_spot:{prev_iso}",
+                    max_retries=2,
+                    warmup_on_403=True,
                 )
-                if r_nse.status_code == 200 and r_nse.content:
+                if r_nse is not None and r_nse.status_code == 200 and r_nse.content:
                     with zipfile.ZipFile(io.BytesIO(r_nse.content)) as zf:
                         with zf.open(zf.namelist()[0]) as f:
                             df_prev_nse = pd.read_csv(f, low_memory=False)
@@ -628,10 +822,14 @@ def _sync_index_spot_history(
 
             time.sleep(0.8)
             try:
-                r_bse = client.get(
-                    f"https://www.bseindia.com/download/BhavCopy/Derivative/BhavCopy_BSE_FO_0_0_0_{yyyymmdd}_F_0000.CSV"
+                r_bse = _http_get_with_retry(
+                    client,
+                    f"https://www.bseindia.com/download/BhavCopy/Derivative/BhavCopy_BSE_FO_0_0_0_{yyyymmdd}_F_0000.CSV",
+                    label=f"prev_bse_spot:{prev_iso}",
+                    max_retries=2,
+                    extra_headers={"Referer": "https://www.bseindia.com/"},
                 )
-                if r_bse.status_code == 200 and r_bse.text:
+                if r_bse is not None and r_bse.status_code == 200 and r_bse.text:
                     df_prev_bse = pd.read_csv(
                         io.StringIO(r_bse.text), low_memory=False
                     )
@@ -667,24 +865,21 @@ def _sync_index_spot_history(
 
 
 def _sync_nse_fo_bhavcopy(
-    client: httpx.Client, trade_date: date
+    client: httpx.Client, trade_date: date, preloaded_df: pd.DataFrame | None = None
 ) -> tuple[int, int]:
-    yyyymmdd = trade_date.strftime("%Y%m%d")
-    url = (
-        f"https://nsearchives.nseindia.com/content/fo/"
-        f"BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip"
+    df = preloaded_df
+    if df is None:
+        df = _fetch_nse_fo_dataframe(client, trade_date)
+    if df is None or df.empty:
+        raise RuntimeError(f"NSE F&O Bhavcopy unavailable for {trade_date}")
+    syms, contracts = _ingest_udiff_fo(df, trade_date, "NSE")
+    logger.info(
+        "Stored NSE F&O Bhavcopy [%s]: %d symbols, %d contracts",
+        trade_date.isoformat(),
+        syms,
+        contracts,
     )
-    time.sleep(NSE_REQUEST_PAUSE_SEC)
-    resp = client.get(url)
-    if resp.status_code != 200 or not resp.content:
-        raise RuntimeError(
-            f"NSE F&O Bhavcopy HTTP {resp.status_code} for {trade_date}"
-        )
-    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-        csv_name = zf.namelist()[0]
-        with zf.open(csv_name) as f:
-            df = pd.read_csv(f, low_memory=False)
-    return _ingest_udiff_fo(df, trade_date, "NSE")
+    return syms, contracts
 
 
 def _sync_bse_fo_bhavcopy(
@@ -697,19 +892,115 @@ def _sync_bse_fo_bhavcopy(
     )
     time.sleep(0.8)
     try:
-        resp = client.get(url)
-        if resp.status_code != 200 or not resp.text:
+        resp = _http_get_with_retry(
+            client,
+            url,
+            label=f"bse_fo:{trade_date.isoformat()}",
+            max_retries=3,
+            extra_headers={"Referer": "https://www.bseindia.com/"},
+        )
+        if resp is None or resp.status_code != 200 or not resp.text:
             logger.warning(
-                "BSE F&O Bhavcopy HTTP %s for %s; skipping BSE.",
-                resp.status_code,
+                "BSE F&O Bhavcopy unavailable (status=%s) for %s; skipping BSE.",
+                resp.status_code if resp is not None else "error",
                 trade_date,
             )
             return 0, 0
         df = pd.read_csv(io.StringIO(resp.text), low_memory=False)
-        return _ingest_udiff_fo(df, trade_date, "BSE")
+        syms, contracts = _ingest_udiff_fo(df, trade_date, "BSE")
+        logger.info(
+            "Stored BSE F&O Bhavcopy [%s]: %d symbols, %d contracts",
+            trade_date.isoformat(),
+            syms,
+            contracts,
+        )
+        return syms, contracts
     except Exception as exc:
-        logger.warning("BSE F&O sync failed gracefully: %s", exc)
+        logger.warning("BSE F&O sync failed gracefully for %s: %s", trade_date, exc)
         return 0, 0
+
+
+def _sync_fo_backfill(
+    client: httpx.Client,
+    trading_dates: list[date],
+    latest_date: date,
+    latest_nse_fo_df: pd.DataFrame | None,
+    fo_days: int = 5,
+) -> tuple[int, int, int, int, list[str]]:
+    """Backfill missing recent F&O Bhavcopy dates chronologically and return latest day counts."""
+    with get_connection() as conn:
+        existing_pairs = {
+            (str(r["trade_date"]), str(r["exchange"]))
+            for r in conn.execute(
+                "SELECT DISTINCT trade_date, exchange FROM fo_contracts"
+            ).fetchall()
+        }
+
+    recent_desc = [td for td in trading_dates[: max(1, fo_days)]]
+    if latest_date not in recent_desc:
+        recent_desc.insert(0, latest_date)
+    chronological = sorted(set(recent_desc))
+
+    nse_syms = 0
+    nse_contracts = 0
+    bse_syms = 0
+    bse_contracts = 0
+    fo_dates_synced: list[str] = []
+
+    for td in chronological:
+        iso = td.isoformat()
+        is_latest = td == latest_date
+        need_nse = is_latest or (iso, "NSE") not in existing_pairs
+        need_bse = is_latest or (iso, "BSE") not in existing_pairs
+
+        if need_nse:
+            s_cnt, c_cnt = _sync_nse_fo_bhavcopy(
+                client,
+                td,
+                preloaded_df=latest_nse_fo_df if is_latest else None,
+            )
+            if c_cnt <= 0 and is_latest:
+                raise RuntimeError(f"NSE F&O Bhavcopy yielded 0 contracts for {iso}")
+            if c_cnt > 0:
+                fo_dates_synced.append(iso)
+            if is_latest:
+                nse_syms, nse_contracts = s_cnt, c_cnt
+
+        if need_bse:
+            bs_cnt, bc_cnt = _sync_bse_fo_bhavcopy(client, td)
+            if is_latest:
+                bse_syms, bse_contracts = bs_cnt, bc_cnt
+
+    return nse_syms, nse_contracts, bse_syms, bse_contracts, fo_dates_synced
+
+
+def _prune_old_eod_rows(keep_fo_days: int = 5, keep_cash_days: int = 35) -> None:
+    """Prune old fo_contracts and cash_delivery partitions so SQLite stays compact."""
+    with get_connection() as conn:
+        conn.execute(
+            """
+            DELETE FROM fo_contracts
+            WHERE trade_date NOT IN (
+                SELECT DISTINCT trade_date
+                FROM fo_contracts
+                ORDER BY trade_date DESC
+                LIMIT ?
+            )
+            """,
+            (keep_fo_days,),
+        )
+        conn.execute(
+            """
+            DELETE FROM cash_delivery
+            WHERE trade_date NOT IN (
+                SELECT DISTINCT trade_date
+                FROM cash_delivery
+                ORDER BY trade_date DESC
+                LIMIT ?
+            )
+            """,
+            (keep_cash_days,),
+        )
 
 
 def _classify_quadrant(rs_ratio: float, rs_momentum: float) -> str:
@@ -926,10 +1217,12 @@ def _sync_index_weights(client: httpx.Client) -> int:
     return len(rows)
 
 
-def _sync_india_vix(client: httpx.Client) -> tuple[float, float] | None:
+def _sync_india_vix(
+    client: httpx.Client, target_date: date | None = None
+) -> tuple[float, float] | None:
     """Fetch India VIX 1Y history, latest close, 1D % change, and 1Y percentile."""
     now_iso = datetime.now(IST).isoformat()
-    vix_points: list[tuple[str, float]] = []
+    vix_map: dict[str, float] = {}
 
     try:
         df = yf.download(
@@ -943,14 +1236,46 @@ def _sync_india_vix(client: httpx.Client) -> tuple[float, float] | None:
                 series = close_col.dropna()
             for idx, val in series.items():
                 v = float(val)
-                if v > 0:
-                    vix_points.append(
-                        (pd.Timestamp(idx).date().isoformat(), round(v, 2))
-                    )
+                if math.isfinite(v) and v > 0:
+                    vix_map[pd.Timestamp(idx).date().isoformat()] = round(v, 2)
     except Exception as exc:
         logger.warning("yfinance ^INDIAVIX 1Y download failed: %s", exc)
 
-    vix_points.sort(key=lambda x: x[0])
+    target_iso = target_date.isoformat() if target_date else None
+    if not vix_map or (target_iso and target_iso not in vix_map):
+        try:
+            resp = _http_get_with_retry(
+                client,
+                "https://www.nseindia.com/api/allIndices",
+                label="india_vix_nse",
+                max_retries=2,
+                extra_headers={
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": "https://www.nseindia.com/",
+                },
+                warmup_on_403=True,
+            )
+            if resp is not None and resp.status_code == 200:
+                payload = resp.json()
+                ts_raw = str(payload.get("timestamp") or "").strip()
+                parsed_dt: date | None = None
+                for fmt in ("%d-%b-%Y %H:%M", "%d-%b-%Y %H:%M:%S"):
+                    try:
+                        parsed_dt = datetime.strptime(ts_raw, fmt).date()
+                        break
+                    except ValueError:
+                        continue
+                if parsed_dt is not None and (target_date is None or parsed_dt == target_date):
+                    for entry in payload.get("data", []):
+                        if str(entry.get("index", "")).strip().upper() == "INDIA VIX":
+                            last_v = float(entry.get("last", 0) or 0)
+                            if last_v > 0:
+                                vix_map[parsed_dt.isoformat()] = round(last_v, 2)
+                            break
+        except Exception as exc:
+            logger.warning("NSE allIndices India VIX fallback failed: %s", exc)
+
+    vix_points = sorted(vix_map.items(), key=lambda x: x[0])
 
     latest_val: float | None = None
     chg_pct: float | None = None
@@ -968,28 +1293,6 @@ def _sync_india_vix(client: httpx.Client) -> tuple[float, float] | None:
         latest_val = vix_points[0][1]
         chg_pct = 0.0
 
-    # Fallback via NSE allIndices JSON if yfinance failed
-    if latest_val is None:
-        try:
-            resp = client.get(
-                "https://www.nseindia.com/api/allIndices",
-                headers={
-                    "Accept": "application/json, text/plain, */*",
-                    "Referer": "https://www.nseindia.com/",
-                },
-            )
-            if resp.status_code == 200:
-                for entry in resp.json().get("data", []):
-                    if str(entry.get("index", "")).strip().upper() == "INDIA VIX":
-                        last_v = float(entry.get("last", 0) or 0)
-                        pct_v = float(entry.get("percentChange", 0) or 0)
-                        if last_v > 0:
-                            latest_val = round(last_v, 2)
-                            chg_pct = round(pct_v, 2)
-                            break
-        except Exception as exc:
-            logger.warning("NSE allIndices India VIX fallback failed: %s", exc)
-
     if vix_points:
         with get_connection() as conn:
             conn.executemany(
@@ -1000,10 +1303,27 @@ def _sync_india_vix(client: httpx.Client) -> tuple[float, float] | None:
                 """,
                 [(dt, "INDIAVIX", val) for dt, val in vix_points],
             )
-        hist_window = [val for _, val in vix_points[-252:]]
-        if len(hist_window) >= 20 and latest_val is not None:
-            below_cnt = sum(1 for val in hist_window if val < latest_val)
-            vix_percentile = round((below_cnt / len(hist_window)) * 100.0, 1)
+            hist_rows = conn.execute(
+                """
+                SELECT close_price
+                FROM index_history
+                WHERE symbol = 'INDIAVIX'
+                ORDER BY trade_date DESC
+                LIMIT 252
+                """
+            ).fetchall()
+        hist_window = [float(r["close_price"]) for r in hist_rows if float(r["close_price"]) > 0]
+        if hist_window:
+            latest_val = round(hist_window[0], 2)
+            prev_val = round(hist_window[1], 2) if len(hist_window) > 1 else latest_val
+            chg_pct = (
+                round(((latest_val - prev_val) / prev_val) * 100.0, 2)
+                if prev_val > 0
+                else 0.0
+            )
+            if len(hist_window) >= 20:
+                below_cnt = sum(1 for val in hist_window if val < latest_val)
+                vix_percentile = round((below_cnt / len(hist_window)) * 100.0, 1)
 
     if latest_val is not None and chg_pct is not None:
         meta_rows = [
@@ -1024,26 +1344,55 @@ def _sync_india_vix(client: httpx.Client) -> tuple[float, float] | None:
     return None
 
 
-def _update_sync_meta(market_date: str, data_mode: str, status_msg: str) -> None:
+def _persist_sync_attempt_meta(
+    attempt_ist: str,
+    ok: bool,
+    error_summary: str | None,
+    sources_succeeded: list[str],
+    sources_failed: list[str],
+    market_date: str | None = None,
+    data_mode: str | None = None,
+    status_msg: str | None = None,
+) -> None:
     now_iso = datetime.now(IST).isoformat()
+    entries: list[tuple[str, str, str]] = [
+        ("last_sync_attempt_ist", attempt_ist, now_iso),
+        ("last_sync_ok", "true" if ok else "false", now_iso),
+        ("last_sync_error", error_summary or "", now_iso),
+        ("last_sync_sources_ok", ", ".join(sources_succeeded), now_iso),
+        ("last_sync_sources_failed", ", ".join(sources_failed), now_iso),
+    ]
+    if market_date is not None:
+        entries.append(("latest_market_date", market_date, now_iso))
+    if data_mode is not None:
+        entries.append(("data_mode", data_mode, now_iso))
+    if status_msg is not None:
+        entries.append(("last_sync_status", status_msg, now_iso))
     with get_connection() as conn:
         conn.executemany(
             """
             INSERT OR REPLACE INTO sync_meta (key, value, updated_at)
             VALUES (?, ?, ?)
             """,
-            [
-                ("latest_market_date", market_date, now_iso),
-                ("data_mode", data_mode, now_iso),
-                ("last_sync_status", status_msg, now_iso),
-            ],
+            entries,
         )
 
 
-def run_reserved_sync() -> SyncSummary | None:
+def _read_existing_market_date() -> str | None:
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT value FROM sync_meta WHERE key = 'latest_market_date'"
+            ).fetchone()
+            return str(row["value"]) if row and row["value"] else None
+    except Exception:
+        return None
+
+
+def run_reserved_sync(backfill_days: int = 5) -> SyncSummary | None:
     """Execute full sync after caller has already reserved the sync slot."""
     try:
-        summary = _run_full_sync_impl()
+        summary = _run_full_sync_impl(backfill_days=backfill_days)
         if summary is not None:
             warm_eod_cache()
         return summary
@@ -1078,72 +1427,156 @@ def trigger_initial_sync_if_needed() -> bool:
     return True
 
 
-def run_full_sync() -> SyncSummary:
+def run_full_sync(
+    backfill_days: int = 5, target_date: date | None = None
+) -> SyncSummary:
     """Execute full NSE + BSE EOD sync into SQLite."""
     global _SYNC_IN_PROGRESS
     with _SYNC_STATE_LOCK:
         _SYNC_IN_PROGRESS = True
-    return _run_full_sync_impl()
+    return _run_full_sync_impl(backfill_days=backfill_days, target_date=target_date)
 
 
-def _run_full_sync_impl() -> SyncSummary:
+def _run_full_sync_impl(
+    backfill_days: int = 5, target_date: date | None = None
+) -> SyncSummary:
     """Locked worker implementation for full NSE + BSE EOD ingestion."""
-    global _SYNC_IN_PROGRESS, _LAST_SYNC_COMPLETED_MONO, _LAST_SYNC_SUCCEEDED
+    global _SYNC_IN_PROGRESS, _LAST_SYNC_COMPLETED_MONO, _LAST_SYNC_SUCCEEDED, _LAST_SYNC_ERROR, _LAST_SYNC_SUMMARY
     succeeded = False
+    error_summary: str | None = None
+    attempt_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    sources_succeeded: list[str] = []
+    sources_failed: list[str] = []
+    previous_date: str | None = None
+
     with _SYNC_LOCK:
         try:
             init_db()
+            previous_date = _read_existing_market_date()
             warnings: list[str] = []
             today_ist = datetime.now(IST).date()
 
             with httpx.Client(
                 headers=CHROME_HEADERS, timeout=20.0, follow_redirects=True
             ) as client:
-                latest_date, latest_cash_df = _find_latest_trading_day(
-                    client, today_ist
-                )
+                _warmup_nse_session(client)
+                if target_date is not None:
+                    latest_cash_df = _fetch_sec_bhavdata_for_date(client, target_date)
+                    if latest_cash_df is None or latest_cash_df.empty:
+                        raise RuntimeError(
+                            f"Cash delivery Bhavcopy unavailable for target_date={target_date.isoformat()}"
+                        )
+                    latest_nse_fo_df = _fetch_nse_fo_dataframe(client, target_date)
+                    if latest_nse_fo_df is None or latest_nse_fo_df.empty:
+                        raise RuntimeError(
+                            f"NSE F&O Bhavcopy unavailable for target_date={target_date.isoformat()}"
+                        )
+                    latest_date = target_date
+                else:
+                    latest_date, latest_cash_df, latest_nse_fo_df = _find_latest_trading_day(
+                        client, today_ist
+                    )
+
                 cash_days, cash_rows, trading_dates = _backfill_cash_delivery(
                     client, latest_date, latest_cash_df, target_days=23
                 )
-                participant_dates = _sync_participant_oi(client, trading_dates)
-                if participant_dates == 0:
-                    warnings.append("Participant OI unavailable")
+                sources_succeeded.append("cash_delivery")
+
+                participant_dates, has_latest_part = _sync_participant_oi(
+                    client, trading_dates, latest_date
+                )
+                if has_latest_part:
+                    sources_succeeded.append("participant_oi")
+                else:
+                    sources_failed.append(
+                        f"participant_oi: missing for {latest_date.isoformat()}"
+                    )
+                    warnings.append("Participant OI unavailable for latest date")
 
                 fii_dii_rows = _sync_fii_dii_cash(client)
-                if fii_dii_rows == 0:
+                if fii_dii_rows > 0:
+                    sources_succeeded.append("fii_dii_cash")
+                else:
+                    sources_failed.append("fii_dii_cash: endpoint unavailable/empty")
                     warnings.append("FII/DII cash endpoint skipped")
 
-                nse_syms, nse_contracts = _sync_nse_fo_bhavcopy(
-                    client, latest_date
+                (
+                    nse_syms,
+                    nse_contracts,
+                    bse_syms,
+                    bse_contracts,
+                    fo_dates_synced,
+                ) = _sync_fo_backfill(
+                    client=client,
+                    trading_dates=trading_dates,
+                    latest_date=latest_date,
+                    latest_nse_fo_df=latest_nse_fo_df,
+                    fo_days=backfill_days,
                 )
-                bse_syms, bse_contracts = _sync_bse_fo_bhavcopy(
-                    client, latest_date
-                )
-                if bse_contracts == 0:
+                sources_succeeded.append("nse_fo_bhavcopy")
+                if bse_contracts > 0:
+                    sources_succeeded.append("bse_fo_bhavcopy")
+                else:
+                    sources_failed.append(
+                        f"bse_fo_bhavcopy: unavailable for {latest_date.isoformat()}"
+                    )
                     warnings.append("BSE F&O Bhavcopy unavailable")
 
-                _sync_index_spot_history(client, trading_dates)
-                _sync_index_weights(client)
-                _sync_india_vix(client)
+                spot_rows = _sync_index_spot_history(client, trading_dates)
+                if spot_rows > 0:
+                    sources_succeeded.append("index_spot_history")
+                else:
+                    sources_failed.append("index_spot_history: empty")
 
+                wt_rows = _sync_index_weights(client)
+                if wt_rows > 0:
+                    sources_succeeded.append("index_weights")
+
+                vix_res = _sync_india_vix(client, target_date=latest_date)
+                if vix_res is not None:
+                    sources_succeeded.append("india_vix")
+                    logger.info(
+                        "Synced India VIX: value=%.2f chg=%+.2f%%",
+                        vix_res[0],
+                        vix_res[1],
+                    )
+                else:
+                    sources_failed.append("india_vix: yfinance and NSE fallback failed")
+                    warnings.append("India VIX update failed")
+
+            _prune_old_eod_rows(keep_fo_days=max(5, backfill_days), keep_cash_days=35)
             prune_and_export_iv_history(keep_days=260)
             rrg_rows = _sync_sector_rrg()
-            if rrg_rows == 0:
+            if rrg_rows > 0:
+                sources_succeeded.append("sector_rrg")
+            else:
+                sources_failed.append("sector_rrg: yfinance empty")
                 warnings.append("Sector RRG yfinance download empty")
 
             market_date_str = latest_date.isoformat()
             status_msg = (
                 f"ok | date={market_date_str} | nse_fo={nse_syms} ({nse_contracts} contracts) | "
-                f"bse_fo={bse_syms} ({bse_contracts} contracts) | cash_days={cash_days} | rrg={rrg_rows}"
+                f"bse_fo={bse_syms} ({bse_contracts} contracts) | cash_days={cash_days} | "
+                f"fo_dates={','.join(fo_dates_synced) or 'none'} | rrg={rrg_rows}"
             )
             if warnings:
                 status_msg += f" | warnings={'; '.join(warnings)}"
 
-            _update_sync_meta(market_date_str, "live", status_msg)
-            clear_eod_cache()
+            _persist_sync_attempt_meta(
+                attempt_ist=attempt_ist,
+                ok=True,
+                error_summary=None if not warnings else "; ".join(warnings),
+                sources_succeeded=sources_succeeded,
+                sources_failed=sources_failed,
+                market_date=market_date_str,
+                data_mode="live",
+                status_msg=status_msg,
+            )
+            invalidate_all_caches()
             succeeded = True
+            error_summary = None
 
-            return SyncSummary(
+            summary = SyncSummary(
                 market_date=market_date_str,
                 cash_days_synced=cash_days,
                 cash_rows_total=cash_rows,
@@ -1155,7 +1588,50 @@ def _run_full_sync_impl() -> SyncSummary:
                 bse_fo_contracts=bse_contracts,
                 sector_rrg_rows=rrg_rows,
                 warnings=warnings,
+                previous_date=previous_date,
+                sources_succeeded=sources_succeeded,
+                sources_failed=sources_failed,
+                error_summary=None,
+                last_sync_attempt_ist=attempt_ist,
+                fo_dates_synced=fo_dates_synced,
             )
+            with _SYNC_STATE_LOCK:
+                _LAST_SYNC_ERROR = None
+                _LAST_SYNC_SUMMARY = {
+                    "synced_date": market_date_str,
+                    "previous_date": previous_date,
+                    "sources_succeeded": list(sources_succeeded),
+                    "sources_failed": list(sources_failed),
+                    "error_summary": None,
+                    "last_sync_attempt_ist": attempt_ist,
+                }
+            return summary
+        except Exception as exc:
+            error_summary = str(exc)
+            if "core_sync" not in sources_failed:
+                sources_failed.append(f"sync_abort: {error_summary}")
+            logger.exception("EOD exchange sync failed: %s", error_summary)
+            try:
+                _persist_sync_attempt_meta(
+                    attempt_ist=attempt_ist,
+                    ok=False,
+                    error_summary=error_summary,
+                    sources_succeeded=sources_succeeded,
+                    sources_failed=sources_failed,
+                )
+            except Exception:
+                logger.exception("Failed to persist sync failure metadata")
+            with _SYNC_STATE_LOCK:
+                _LAST_SYNC_ERROR = error_summary
+                _LAST_SYNC_SUMMARY = {
+                    "synced_date": previous_date,
+                    "previous_date": previous_date,
+                    "sources_succeeded": list(sources_succeeded),
+                    "sources_failed": list(sources_failed),
+                    "error_summary": error_summary,
+                    "last_sync_attempt_ist": attempt_ist,
+                }
+            raise
         finally:
             with _SYNC_STATE_LOCK:
                 _SYNC_IN_PROGRESS = False

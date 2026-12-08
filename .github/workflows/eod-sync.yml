@@ -1,0 +1,103 @@
+name: Daily EOD Market Sync
+
+on:
+  schedule:
+    # 19:15 IST Mon-Fri (UTC+05:30 -> 13:45 UTC)
+    - cron: "45 13 * * 1-5"
+    # 20:00 IST retry Mon-Fri (UTC+05:30 -> 14:30 UTC)
+    - cron: "30 14 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      backfill_days:
+        description: "Number of recent trading sessions to verify/backfill"
+        required: false
+        default: "5"
+      target_date:
+        description: "Optional explicit YYYY-MM-DD date to ingest"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  eod-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Download previous eod-latest release snapshot if present
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view eod-latest >/dev/null 2>&1; then
+            if gh release download eod-latest -p apexflow.db.gz -D /tmp --clobber; then
+              gunzip -f /tmp/apexflow.db.gz
+              mv /tmp/apexflow.db backend/data/apexflow.db
+              echo "Restored base database from eod-latest release."
+            else
+              echo "eod-latest release exists without apexflow.db.gz; using repo DB."
+            fi
+          else
+            echo "No eod-latest release yet; using repo DB."
+          fi
+
+      - name: Run NSE/BSE EOD ingestion & backfill
+        working-directory: backend
+        env:
+          BACKFILL_DAYS: ${{ github.event.inputs.backfill_days || '5' }}
+          TARGET_DATE: ${{ github.event.inputs.target_date || '' }}
+        run: |
+          if [ -n "$TARGET_DATE" ]; then
+            python -m scripts.sync_now --backfill-days "$BACKFILL_DAYS" --target-date "$TARGET_DATE" --export-gz /tmp/apexflow.db.gz
+          else
+            python -m scripts.sync_now --backfill-days "$BACKFILL_DAYS" --export-gz /tmp/apexflow.db.gz
+          fi
+
+      - name: Publish compact SQLite snapshot to rolling eod-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view eod-latest >/dev/null 2>&1; then
+            gh release upload eod-latest /tmp/apexflow.db.gz --clobber
+          else
+            gh release create eod-latest /tmp/apexflow.db.gz \
+              --title "Latest EOD Market Snapshot" \
+              --notes "Automated rolling NSE/BSE EOD SQLite snapshot updated by GitHub Actions."
+          fi
+
+      - name: Notify Render API to swap DB and invalidate caches (with free-tier wake tolerance)
+        env:
+          RENDER_API_URL: ${{ secrets.RENDER_API_URL }}
+          SYNC_RELOAD_TOKEN: ${{ secrets.SYNC_RELOAD_TOKEN }}
+        run: |
+          if [ -z "$RENDER_API_URL" ] || [ -z "$SYNC_RELOAD_TOKEN" ]; then
+            echo "::warning::RENDER_API_URL or SYNC_RELOAD_TOKEN secret is not set; skipping live reload webhook (cold starts will still pull eod-latest release)."
+            exit 0
+          fi
+          TARGET_URL="${RENDER_API_URL%/}/api/sync/reload"
+          # Wake Render free-tier instance cleanly before uploading compressed snapshot
+          curl -sS -o /dev/null --max-time 60 "${RENDER_API_URL%/}/api/health" || true
+          if ! curl -fsS -X POST "$TARGET_URL" \
+            -H "Authorization: Bearer $SYNC_RELOAD_TOKEN" \
+            -H "Content-Type: application/gzip" \
+            --data-binary @/tmp/apexflow.db.gz \
+            --retry 3 \
+            --retry-delay 10 \
+            --retry-all-errors \
+            --max-time 120; then
+            echo "::warning::Render /api/sync/reload timed out or failed; eod-latest release asset is already updated for next cold start."
+          fi

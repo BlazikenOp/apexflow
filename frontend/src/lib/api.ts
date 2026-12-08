@@ -16,6 +16,13 @@ export interface HealthStatus {
   market_date: string;
   data_mode: string;
   market_status?: "OPEN" | "CLOSED";
+  session_state?: "LIVE" | "SETTLING" | "LAST_SESSION";
+  eod_status?: "UPDATED" | "STALE" | "MOCK";
+  expected_market_date?: string | null;
+  sessions_behind?: number;
+  last_sync_attempt_ist?: string | null;
+  last_sync_ok?: boolean | null;
+  last_sync_error?: string | null;
   india_vix?: IndiaVIXInfo | null;
 }
 
@@ -391,6 +398,7 @@ export async function apiFetch<T>(
 ): Promise<T> {
   const url = `${API_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`;
   const response = await fetch(url, {
+    cache: "no-store",
     ...init,
     headers: {
       Accept: "application/json",
@@ -412,6 +420,11 @@ export interface SyncTriggerResponse {
   status: string;
   message: string;
   retry_after_sec?: number;
+  synced_date?: string | null;
+  previous_date?: string | null;
+  sources_succeeded?: string[];
+  sources_failed?: string[];
+  error_summary?: string | null;
 }
 
 export interface SyncStatusResponse {
@@ -419,6 +432,14 @@ export interface SyncStatusResponse {
   last_sync_ok?: boolean | null;
   market_date: string;
   data_mode: string;
+  eod_status?: "UPDATED" | "STALE" | "MOCK";
+  sessions_behind?: number;
+  synced_date?: string | null;
+  previous_date?: string | null;
+  sources_succeeded?: string[];
+  sources_failed?: string[];
+  error_summary?: string | null;
+  last_sync_attempt_ist?: string | null;
 }
 
 let eodCacheEpoch = 0;
@@ -721,8 +742,12 @@ export interface IntradayScannerStock {
 
 export interface IntradayPulseResponse {
   market_status: "OPEN" | "CLOSED";
+  session_state?: "LIVE" | "SETTLING" | "LAST_SESSION";
   session_date: string;
   last_updated_ist: string;
+  data_timestamp_ist?: string;
+  fetched_at_ist?: string;
+  price_basis?: "intraday_5m" | "settled_close" | "eod_fallback";
   session_elapsed_pct: number;
   cache_ttl_sec: number;
   data_source: "yfinance" | "eod_fallback";

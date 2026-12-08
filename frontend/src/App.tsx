@@ -32,6 +32,10 @@ export function App() {
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [showWakeBanner, setShowWakeBanner] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{
+    type: "error" | "info";
+    text: string;
+  } | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   const [intradayData, setIntradayData] =
@@ -45,6 +49,7 @@ export function App() {
   const slowTimerRef = useRef<number | null>(null);
   const hasReadyRef = useRef(false);
   const coldWaitingRef = useRef(false);
+  const lastMarketDateRef = useRef<string | null>(null);
   const workspaceRef = useRef<WorkspaceMode>("eod");
   workspaceRef.current = workspace;
   const eodTabRef = useRef<EodSubTab>("smart-money");
@@ -134,6 +139,15 @@ export function App() {
 
         hasReadyRef.current = true;
         setShowWakeBanner(false);
+        const prevDate = lastMarketDateRef.current;
+        if (prevDate && data.market_date && prevDate !== data.market_date) {
+          clearFrontendEodCache();
+          setRefreshKey((k) => k + 1);
+          if (intradayFetchedOnceRef.current) {
+            void loadIntradayPulse(true, true);
+          }
+        }
+        lastMarketDateRef.current = data.market_date;
         if (coldWaitingRef.current) {
           coldWaitingRef.current = false;
           setRefreshKey((k) => k + 1);
@@ -211,9 +225,14 @@ export function App() {
   const handleSyncData = useCallback(async () => {
     if (syncing) return;
     setSyncing(true);
+    setSyncNotice(null);
     try {
       const res = await triggerSync();
       if (res.status === "cooldown") {
+        setSyncNotice({
+          type: "info",
+          text: res.message || "Sync cooldown active. Try again shortly.",
+        });
         return;
       }
       for (let attempt = 0; attempt < 90; attempt++) {
@@ -224,24 +243,46 @@ export function App() {
             clearFrontendEodCache();
             await checkHealth();
             setRefreshKey((k) => k + 1);
+            if (intradayFetchedOnceRef.current) {
+              void loadIntradayPulse(true, true);
+            }
             if (workspaceRef.current !== "eod") {
               prefetchRemainingEodTabs(
                 eodTabRef.current,
                 selectedFoSymbolRef.current
               );
             }
+            if (st.sources_failed && st.sources_failed.length > 0) {
+              setSyncNotice({
+                type: "info",
+                text: `Synced ${st.synced_date ?? st.market_date} with partial source warnings: ${st.sources_failed.join(", ")}`,
+              });
+            }
           } else {
             await checkHealth();
+            setSyncNotice({
+              type: "error",
+              text: st.error_summary
+                ? `EOD sync failed: ${st.error_summary}`
+                : "EOD sync failed. Displaying latest available settled session.",
+            });
           }
           break;
         }
       }
-    } catch {
+    } catch (err) {
       await checkHealth();
+      setSyncNotice({
+        type: "error",
+        text:
+          err instanceof Error
+            ? `EOD sync request failed: ${err.message}`
+            : "EOD sync request failed.",
+      });
     } finally {
       setSyncing(false);
     }
-  }, [syncing, checkHealth]);
+  }, [syncing, checkHealth, loadIntradayPulse]);
 
   return (
     <div className="min-h-screen bg-black text-[#F5F5F5]">
@@ -263,6 +304,27 @@ export function App() {
       />
 
       <main className="mx-auto max-w-[1440px] px-4 py-6 xl:px-6">
+        {syncNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`mb-4 flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-[12px] ${
+              syncNotice.type === "error"
+                ? "border-[#991B1B] bg-[#16080A] text-[#FCA5A5]"
+                : "border-[#B45309] bg-[#1B1408] text-[#FDE68A]"
+            }`}
+          >
+            <span>{syncNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setSyncNotice(null)}
+              className="cursor-pointer rounded border border-current/25 px-2 py-0.5 text-[11px] font-semibold hover:bg-white/10"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {showWakeBanner && (
           <div
             role="status"

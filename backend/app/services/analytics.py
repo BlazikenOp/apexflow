@@ -1,5 +1,5 @@
 import math
-from datetime import datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -50,7 +50,12 @@ from app.services.weight_constants import (
     STATIC_NIFTY50_WEIGHTS,
     STATIC_SECTOR_WEIGHTS,
 )
-from app.services.exchange_sync import has_market_data, is_sync_running
+from app.services.exchange_sync import (
+    get_last_sync_error,
+    get_last_sync_succeeded,
+    has_market_data,
+    is_sync_running,
+)
 
 SECTOR_MAP: dict[str, str] = {
     "RELIANCE": "Energy",
@@ -522,18 +527,62 @@ def _classify_vix_regime(val: float) -> Literal["Low Vol", "Normal", "Elevated"]
 
 IST = ZoneInfo("Asia/Kolkata")
 
+# Fixed Indian national / exchange holidays (2025-2027)
+NSE_FIXED_HOLIDAYS: set[date] = {
+    # 2025
+    date(2025, 1, 26),
+    date(2025, 5, 1),
+    date(2025, 8, 15),
+    date(2025, 10, 2),
+    date(2025, 12, 25),
+    # 2026
+    date(2026, 1, 26),
+    date(2026, 5, 1),
+    date(2026, 8, 15),
+    date(2026, 10, 2),
+    date(2026, 12, 25),
+    # 2027
+    date(2027, 1, 26),
+    date(2027, 5, 1),
+    date(2027, 8, 15),
+    date(2027, 10, 2),
+    date(2027, 12, 25),
+}
 
-def get_ist_market_status(now_ist: datetime | None = None) -> tuple[Literal["OPEN", "CLOSED"], float]:
-    """Return ('OPEN'|'CLOSED', session_elapsed_pct) in Asia/Kolkata IST market hours."""
+
+def is_nse_trading_day(d: date) -> bool:
+    """Return True when date is a weekday and not a known fixed NSE holiday."""
+    return d.weekday() < 5 and d not in NSE_FIXED_HOLIDAYS
+
+
+def _normalize_ist(now_ist: datetime | None = None) -> datetime:
     cur = now_ist or datetime.now(IST)
     if cur.tzinfo is None:
-        cur = cur.replace(tzinfo=IST)
-    else:
-        cur = cur.astimezone(IST)
+        return cur.replace(tzinfo=IST)
+    return cur.astimezone(IST)
 
-    is_weekday = cur.weekday() < 5
+
+def get_ist_session_state(
+    now_ist: datetime | None = None,
+) -> Literal["LIVE", "SETTLING", "LAST_SESSION"]:
+    """Classify current IST market state into LIVE, SETTLING (15:30-15:45), or LAST_SESSION."""
+    cur = _normalize_ist(now_ist)
+    if not is_nse_trading_day(cur.date()):
+        return "LAST_SESSION"
     cur_t = cur.time()
-    if is_weekday and dt_time(9, 15) <= cur_t <= dt_time(15, 30):
+    if dt_time(9, 15) <= cur_t < dt_time(15, 30):
+        return "LIVE"
+    if dt_time(15, 30) <= cur_t < dt_time(15, 45):
+        return "SETTLING"
+    return "LAST_SESSION"
+
+
+def get_ist_market_status(
+    now_ist: datetime | None = None,
+) -> tuple[Literal["OPEN", "CLOSED"], float]:
+    """Return ('OPEN'|'CLOSED', session_elapsed_pct) in Asia/Kolkata IST market hours."""
+    cur = _normalize_ist(now_ist)
+    if get_ist_session_state(cur) == "LIVE":
         open_dt = cur.replace(hour=9, minute=15, second=0, microsecond=0)
         elapsed_mins = (cur - open_dt).total_seconds() / 60.0
         elapsed_pct = round(max(0.05, min(1.0, elapsed_mins / 375.0)), 4)
@@ -541,12 +590,62 @@ def get_ist_market_status(now_ist: datetime | None = None) -> tuple[Literal["OPE
     return "CLOSED", 1.0
 
 
+def get_expected_latest_eod_date(now_ist: datetime | None = None) -> date:
+    """Return the latest completed NSE EOD session expected (19:30 IST cutoff on trading days)."""
+    cur = _normalize_ist(now_ist)
+    today = cur.date()
+    if is_nse_trading_day(today) and cur.time() >= dt_time(19, 30):
+        return today
+    probe = today - timedelta(days=1)
+    for _ in range(14):
+        if is_nse_trading_day(probe):
+            return probe
+        probe -= timedelta(days=1)
+    return probe
+
+
+def count_trading_sessions_behind(
+    market_date_str: str | None, expected_date: date
+) -> int:
+    """Count completed NSE trading sessions between market_date_str and expected_date."""
+    if not market_date_str:
+        return 1
+    try:
+        cur_dt = date.fromisoformat(market_date_str[:10])
+    except ValueError:
+        return 1
+    if cur_dt >= expected_date:
+        return 0
+    behind = 0
+    probe = cur_dt + timedelta(days=1)
+    while probe <= expected_date:
+        if is_nse_trading_day(probe):
+            behind += 1
+        probe += timedelta(days=1)
+    return behind
+
+
 def get_health_status() -> HealthResponse:
-    """Return live sync status, market hours status, and India VIX from SQLite."""
+    """Return live sync status, market hours status, honest EOD staleness, and India VIX from SQLite."""
     meta = _get_sync_meta()
     market_date = meta.get("latest_market_date")
     data_mode = meta.get("data_mode")
-    market_status, _ = get_ist_market_status()
+    now_ist = datetime.now(IST)
+    session_state = get_ist_session_state(now_ist)
+    market_status, _ = get_ist_market_status(now_ist)
+    expected_eod = get_expected_latest_eod_date(now_ist)
+    expected_str = expected_eod.isoformat()
+
+    last_attempt = meta.get("last_sync_attempt_ist")
+    mem_ok = get_last_sync_succeeded()
+    if mem_ok is not None:
+        last_sync_ok: bool | None = mem_ok
+    elif "last_sync_ok" in meta:
+        last_sync_ok = meta["last_sync_ok"].lower() == "true"
+    else:
+        last_sync_ok = None
+
+    last_sync_error = get_last_sync_error() or meta.get("last_sync_error") or None
 
     india_vix: IndiaVIXInfo | None = None
     raw_vix = meta.get("india_vix_value")
@@ -622,6 +721,10 @@ def get_health_status() -> HealthResponse:
     syncing = is_sync_running()
 
     if market_date and data_mode == "live":
+        sessions_behind = count_trading_sessions_behind(market_date, expected_eod)
+        eod_status: Literal["UPDATED", "STALE", "MOCK"] = (
+            "STALE" if sessions_behind > 0 else "UPDATED"
+        )
         return HealthResponse(
             status="ok",
             db_ready=db_ready,
@@ -629,6 +732,13 @@ def get_health_status() -> HealthResponse:
             market_date=market_date,
             data_mode="live",
             market_status=market_status,
+            session_state=session_state,
+            eod_status=eod_status,
+            expected_market_date=expected_str,
+            sessions_behind=sessions_behind,
+            last_sync_attempt_ist=last_attempt,
+            last_sync_ok=last_sync_ok,
+            last_sync_error=last_sync_error,
             india_vix=india_vix,
         )
     return HealthResponse(
@@ -638,6 +748,13 @@ def get_health_status() -> HealthResponse:
         market_date="2026-12-01",
         data_mode="mock",
         market_status=market_status,
+        session_state=session_state,
+        eod_status="MOCK",
+        expected_market_date=expected_str,
+        sessions_behind=count_trading_sessions_behind("2026-12-01", expected_eod),
+        last_sync_attempt_ist=last_attempt,
+        last_sync_ok=last_sync_ok,
+        last_sync_error=last_sync_error,
         india_vix=india_vix
         or IndiaVIXInfo(
             value=14.85, chg_pct=0.42, regime="Normal", percentile=54.0
@@ -1382,11 +1499,21 @@ def get_fo_heatmap_data() -> FOHeatmapResponse:
             """
             SELECT symbol, expiry_date, open_interest, chg_in_oi
             FROM fo_contracts
-            WHERE trade_date = ? AND instrument = 'STF' AND expiry_date >= ?
+            WHERE trade_date = ? AND instrument = 'STF' AND expiry_date > ?
             ORDER BY symbol ASC, expiry_date ASC
             """,
             (fo_date, fo_date),
         ).fetchall()
+        if not fut_rows:
+            fut_rows = conn.execute(
+                """
+                SELECT symbol, expiry_date, open_interest, chg_in_oi
+                FROM fo_contracts
+                WHERE trade_date = ? AND instrument = 'STF' AND expiry_date >= ?
+                ORDER BY symbol ASC, expiry_date ASC
+                """,
+                (fo_date, fo_date),
+            ).fetchall()
 
         iv_rows = conn.execute(
             """
@@ -1666,15 +1793,26 @@ def _compute_stock_regimes_batch(fo_date: str) -> list[StockRegimeItem]:
         fut_chg_map: dict[str, int] = {}
         fut_near_exp: dict[str, str] = {}
         fut_spot_map: dict[str, float] = {}
-        for r in conn.execute(
+        stf_rows = conn.execute(
             """
             SELECT symbol, expiry_date, underlying_price, close_price, chg_in_oi
             FROM fo_contracts
-            WHERE trade_date = ? AND instrument = 'STF' AND expiry_date >= ?
+            WHERE trade_date = ? AND instrument = 'STF' AND expiry_date > ?
             ORDER BY symbol ASC, expiry_date ASC
             """,
             (fo_date, fo_date),
-        ).fetchall():
+        ).fetchall()
+        if not stf_rows:
+            stf_rows = conn.execute(
+                """
+                SELECT symbol, expiry_date, underlying_price, close_price, chg_in_oi
+                FROM fo_contracts
+                WHERE trade_date = ? AND instrument = 'STF' AND expiry_date >= ?
+                ORDER BY symbol ASC, expiry_date ASC
+                """,
+                (fo_date, fo_date),
+            ).fetchall()
+        for r in stf_rows:
             sym = str(r["symbol"])
             exp = str(r["expiry_date"])
             if sym not in fut_near_exp:
@@ -1683,10 +1821,18 @@ def _compute_stock_regimes_batch(fo_date: str) -> list[StockRegimeItem]:
             if exp == fut_near_exp[sym]:
                 fut_chg_map[sym] = fut_chg_map.get(sym, 0) + int(r["chg_in_oi"] or 0)
 
-        # Nearest active option expiry per stock (matches get_oi_radar expiry='nearest')
-        nearest_exp_map = {
-            str(r["symbol"]): str(r["min_exp"])
-            for r in conn.execute(
+        # Nearest active option expiry per stock (rolls past same-day settled expiry)
+        min_exp_rows = conn.execute(
+            """
+            SELECT symbol, MIN(expiry_date) AS min_exp
+            FROM fo_contracts
+            WHERE trade_date = ? AND instrument = 'STO' AND expiry_date > ?
+            GROUP BY symbol
+            """,
+            (fo_date, fo_date),
+        ).fetchall()
+        if not min_exp_rows:
+            min_exp_rows = conn.execute(
                 """
                 SELECT symbol, MIN(expiry_date) AS min_exp
                 FROM fo_contracts
@@ -1695,6 +1841,8 @@ def _compute_stock_regimes_batch(fo_date: str) -> list[StockRegimeItem]:
                 """,
                 (fo_date, fo_date),
             ).fetchall()
+        nearest_exp_map = {
+            str(r["symbol"]): str(r["min_exp"]) for r in min_exp_rows
         }
 
         opt_rows = conn.execute(
@@ -2079,11 +2227,22 @@ def get_oi_radar(symbol: str, expiry: str = "nearest") -> OIRadarResponse:
             SELECT DISTINCT expiry_date
             FROM fo_contracts
             WHERE trade_date = ? AND symbol = ? AND instrument IN ('IDO', 'STO')
-              AND expiry_date >= ?
+              AND expiry_date > ?
             ORDER BY expiry_date ASC
             """,
             (fo_date, sym, fo_date),
         ).fetchall()
+        if not exp_rows:
+            exp_rows = conn.execute(
+                """
+                SELECT DISTINCT expiry_date
+                FROM fo_contracts
+                WHERE trade_date = ? AND symbol = ? AND instrument IN ('IDO', 'STO')
+                  AND expiry_date >= ?
+                ORDER BY expiry_date ASC
+                """,
+                (fo_date, sym, fo_date),
+            ).fetchall()
         if not exp_rows:
             exp_rows = conn.execute(
                 """
@@ -2296,7 +2455,11 @@ def get_oi_radar(symbol: str, expiry: str = "nearest") -> OIRadarResponse:
         if spot_price > 0
         else 0.0
     )
-    active_futs = [fr for fr in fut_rows if str(fr["expiry_date"]) >= fo_date] or fut_rows
+    active_futs = (
+        [fr for fr in fut_rows if str(fr["expiry_date"]) > fo_date]
+        or [fr for fr in fut_rows if str(fr["expiry_date"]) >= fo_date]
+        or fut_rows
+    )
     near_fut_exp = str(active_futs[0]["expiry_date"]) if active_futs else None
     fut_oi_chg = (
         sum(

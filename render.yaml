@@ -18,5 +18,9 @@ services:
         value: https://.*\.vercel\.app
       - key: SYNC_COOLDOWN_SECONDS
         value: "300"
+      - key: APEXFLOW_DB_URL
+        value: https://github.com/BlazikenOp/apexflow/releases/download/eod-latest/apexflow.db.gz
+      - key: SYNC_RELOAD_TOKEN
+        sync: false
       - key: FRONTEND_URL
         sync: false

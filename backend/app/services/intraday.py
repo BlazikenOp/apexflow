@@ -5,9 +5,10 @@ import logging
 import math
 import time
 from datetime import date, datetime, time as dt_time
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+import httpx
 import pandas as pd
 import yfinance as yf
 
@@ -25,9 +26,10 @@ from app.services.analytics import (
     HEATMAP_SECTOR_MAP,
     _compute_max_pain,
     get_ist_market_status,
+    get_ist_session_state,
     get_nifty50_weights_map,
 )
-from app.services.exchange_sync import SECTOR_TICKERS
+from app.services.exchange_sync import CHROME_HEADERS, SECTOR_TICKERS
 from app.services.iv_engine import compute_benchmark_atm_ivs_from_db
 from app.services.weight_constants import STATIC_NIFTY50_WEIGHTS
 
@@ -337,17 +339,27 @@ def _load_settled_eod_context(
             context[sym]["atm_iv"] = round(iv_val, 2)
 
     with get_connection() as conn:
-        # Nearest-expiry OI walls & Max Pain per symbol from fo_contracts
+        # Nearest-expiry OI walls & Max Pain per symbol from fo_contracts (rolls past same-day expired contracts)
         if fo_date:
             min_exp_rows = conn.execute(
                 f"""
                 SELECT symbol, MIN(expiry_date) AS min_exp
                 FROM fo_contracts
-                WHERE trade_date = ? AND instrument IN ('IDO', 'STO') AND expiry_date >= ? AND symbol IN ({placeholders})
+                WHERE trade_date = ? AND instrument IN ('IDO', 'STO') AND expiry_date > ? AND symbol IN ({placeholders})
                 GROUP BY symbol
                 """,
                 (fo_date, fo_date, *target_syms),
             ).fetchall()
+            if not min_exp_rows:
+                min_exp_rows = conn.execute(
+                    f"""
+                    SELECT symbol, MIN(expiry_date) AS min_exp
+                    FROM fo_contracts
+                    WHERE trade_date = ? AND instrument IN ('IDO', 'STO') AND expiry_date >= ? AND symbol IN ({placeholders})
+                    GROUP BY symbol
+                    """,
+                    (fo_date, fo_date, *target_syms),
+                ).fetchall()
             nearest_exp = {
                 str(r["symbol"]).upper(): str(r["min_exp"]) for r in min_exp_rows
             }
@@ -356,11 +368,21 @@ def _load_settled_eod_context(
                 f"""
                 SELECT symbol, expiry_date, strike_price, option_type, underlying_price, open_interest
                 FROM fo_contracts
-                WHERE trade_date = ? AND instrument IN ('IDO', 'STO') AND expiry_date >= ? AND symbol IN ({placeholders})
+                WHERE trade_date = ? AND instrument IN ('IDO', 'STO') AND expiry_date > ? AND symbol IN ({placeholders})
                 ORDER BY symbol ASC, strike_price ASC
                 """,
                 (fo_date, fo_date, *target_syms),
             ).fetchall()
+            if not opt_rows:
+                opt_rows = conn.execute(
+                    f"""
+                    SELECT symbol, expiry_date, strike_price, option_type, underlying_price, open_interest
+                    FROM fo_contracts
+                    WHERE trade_date = ? AND instrument IN ('IDO', 'STO') AND expiry_date >= ? AND symbol IN ({placeholders})
+                    ORDER BY symbol ASC, strike_price ASC
+                    """,
+                    (fo_date, fo_date, *target_syms),
+                ).fetchall()
 
             grouped: dict[str, list[Any]] = {}
             for orow in opt_rows:
@@ -466,18 +488,138 @@ def _extract_1d_session_volume(df_1d: pd.DataFrame, session_dt: date) -> int:
     return int(round(float(raw))) if pd.notna(raw) and math.isfinite(float(raw)) and float(raw) > 0 else 0
 
 
+def _extract_1d_settled_close(df_1d: pd.DataFrame, session_dt: date) -> tuple[float, float]:
+    """Return (settled_close, prior_day_close) from daily 1d bars matching session_dt."""
+    norm = _normalize_1d_index_dates(df_1d)
+    if norm.empty:
+        return 0.0, 0.0
+    exact = norm[norm["_trade_date"] == session_dt]
+    if exact.empty:
+        return 0.0, 0.0
+    settled = float(exact["Close"].iloc[-1])
+    if not math.isfinite(settled) or settled <= 0:
+        return 0.0, 0.0
+    prior = norm[norm["_trade_date"] < session_dt]
+    prev_close = float(prior["Close"].iloc[-1]) if not prior.empty else settled
+    if not math.isfinite(prev_close) or prev_close <= 0:
+        prev_close = settled
+    return round(settled, 2), round(prev_close, 2)
+
+
+def _pick_latest_5m_timestamp(
+    batch_5m: pd.DataFrame, anchor_tickers: list[str]
+) -> pd.Timestamp | None:
+    """Return the latest 5m candle timestamp in IST across anchor tickers."""
+    latest_ts: pd.Timestamp | None = None
+    for tk in anchor_tickers:
+        norm = _normalize_5m_index_ist(_extract_ticker_df(batch_5m, tk))
+        if not norm.empty:
+            ts = pd.Timestamp(norm.index[-1])
+            if latest_ts is None or ts > latest_ts:
+                latest_ts = ts
+    return latest_ts
+
+
+_NSE_ALL_INDICES_KEY_MAP: dict[str, str] = {
+    "NIFTY 50": "NIFTY",
+    "NIFTY BANK": "BANKNIFTY",
+    "NIFTY FINANCIAL SERVICES": "FINNIFTY",
+    "INDIA VIX": "INDIAVIX",
+    **{k: k for k in SECTOR_TICKERS.keys()},
+}
+
+
+def _parse_nse_timestamp(raw_ts: str) -> datetime | None:
+    cleaned = raw_ts.strip()
+    for fmt in ("%d-%b-%Y %H:%M", "%d-%b-%Y %H:%M:%S", "%d-%B-%Y %H:%M"):
+        try:
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=IST)
+        except ValueError:
+            continue
+    return None
+
+
+def _fetch_nse_settled_all_indices(
+    session_dt: date,
+) -> dict[str, tuple[float, float]]:
+    """Fetch official post-close NSE allIndices quotes validated for session_dt (>= 15:30 IST)."""
+    url = "https://www.nseindia.com/api/allIndices"
+    req_headers = {
+        **CHROME_HEADERS,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.nseindia.com/",
+    }
+    try:
+        with httpx.Client(
+            headers=req_headers, timeout=4.5, follow_redirects=True
+        ) as client:
+            resp = client.get(url)
+            if resp.status_code in (401, 403):
+                try:
+                    client.get("https://www.nseindia.com", timeout=3.5)
+                except Exception:
+                    pass
+                resp = client.get(url)
+            if resp.status_code != 200:
+                logger.warning(
+                    "NSE allIndices returned HTTP %s during post-close lookup; falling back to yfinance 1d.",
+                    resp.status_code,
+                )
+                return {}
+            payload = resp.json()
+    except Exception as exc:
+        logger.warning(
+            "NSE allIndices post-close lookup failed (%s); falling back to yfinance 1d.",
+            exc,
+        )
+        return {}
+
+    ts_raw = str(payload.get("timestamp") or "")
+    parsed_ts = _parse_nse_timestamp(ts_raw)
+    if parsed_ts is None:
+        logger.warning("NSE allIndices missing/unparseable timestamp %r; skipping.", ts_raw)
+        return {}
+    if parsed_ts.date() != session_dt or parsed_ts.time() < dt_time(15, 30):
+        logger.info(
+            "NSE allIndices timestamp %s does not represent settled close for %s; skipping.",
+            parsed_ts.isoformat(),
+            session_dt,
+        )
+        return {}
+
+    settled: dict[str, tuple[float, float]] = {}
+    for entry in payload.get("data", []):
+        raw_name = str(entry.get("index") or "").strip().upper()
+        mapped = _NSE_ALL_INDICES_KEY_MAP.get(raw_name)
+        if not mapped:
+            continue
+        try:
+            last_v = float(entry.get("last") or 0.0)
+            prev_v = float(entry.get("previousClose") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if last_v > 0:
+            settled[mapped] = (
+                round(last_v, 2),
+                round(prev_v if prev_v > 0 else last_v, 2),
+            )
+    return settled
+
+
 def _build_eod_fallback_pulse(
     n50_weights: dict[str, float],
     eod_ctx: dict[str, dict[str, Any]],
     market_status: Any,
+    session_state: Literal["LIVE", "SETTLING", "LAST_SESSION"],
     session_elapsed_pct: float,
-    now_ist_str: str,
+    fetched_at_ist: str,
 ) -> IntradayPulseResponse:
     """Graceful EOD SQLite fallback when upstream Yahoo Finance network calls fail."""
     meta = eod_ctx.get("_META", {})
     session_date = str(meta.get("cash_date") or meta.get("fo_date") or "2026-12-04")
     vix_val = round(float(meta.get("vix_val") or 15.0), 2)
     vix_chg = round(float(meta.get("vix_chg") or 0.0), 2)
+    data_ts = f"{session_date} · Settled EOD Fallback"
 
     indices_cards: list[IntradayIndexCard] = []
     nifty_prev = 25600.0
@@ -631,8 +773,12 @@ def _build_eod_fallback_pulse(
 
     return IntradayPulseResponse(
         market_status=market_status,
+        session_state=session_state,
         session_date=session_date,
-        last_updated_ist=now_ist_str,
+        last_updated_ist=data_ts,
+        data_timestamp_ist=data_ts,
+        fetched_at_ist=fetched_at_ist,
+        price_basis="eod_fallback",
         session_elapsed_pct=round(session_elapsed_pct, 4),
         cache_ttl_sec=int(CACHE_TTL_SEC),
         data_source="eod_fallback",
@@ -654,8 +800,11 @@ def _assemble_intraday_pulse_from_frames(
     n50_weights: dict[str, float],
     eod_ctx: dict[str, dict[str, Any]],
     market_status: Any,
+    session_state: Literal["LIVE", "SETTLING", "LAST_SESSION"],
     session_elapsed_pct: float,
-    now_ist_str: str,
+    fetched_at_ist: str,
+    now_ist_date: date | None = None,
+    use_nse_settled_quote: bool = True,
 ) -> IntradayPulseResponse | None:
     """Compute full IntradayPulseResponse from batched 5m + 1d DataFrames and SQLite EOD context."""
     anchor_list = ["^NSEI", "^BSESN", "HDFCBANK.NS", "RELIANCE.NS", "INFY.NS"]
@@ -664,50 +813,128 @@ def _assemble_intraday_pulse_from_frames(
         return None
     session_date_str = session_dt.isoformat()
 
-    # India VIX live snapshot: keep 1-to-1 parity with Navbar settled EOD VIX when market is CLOSED
+    effective_state = session_state
+    effective_market_status = market_status
+    effective_elapsed_pct = session_elapsed_pct
+    if now_ist_date is not None and session_dt < now_ist_date:
+        # Handles unlisted exchange holidays: feed points to prior trading session
+        effective_state = "LAST_SESSION"
+        effective_market_status = "CLOSED"
+        effective_elapsed_pct = 1.0
+
+    latest_5m_ts = _pick_latest_5m_timestamp(batch_5m, anchor_list)
+    if effective_state == "LAST_SESSION":
+        data_timestamp_ist = "Settled Close (15:30 IST)"
+        price_basis: Literal["intraday_5m", "settled_close", "eod_fallback"] = "settled_close"
+    elif effective_state == "SETTLING":
+        ts_lbl = latest_5m_ts.strftime("%H:%M:%S IST") if latest_5m_ts is not None else "15:30:00 IST"
+        data_timestamp_ist = f"Provisional {ts_lbl} (Settling)"
+        price_basis = "intraday_5m"
+    else:
+        ts_lbl = latest_5m_ts.strftime("%H:%M:%S IST") if latest_5m_ts is not None else fetched_at_ist
+        data_timestamp_ist = f"Feed {ts_lbl}"
+        price_basis = "intraday_5m"
+
+    nse_settled: dict[str, tuple[float, float]] = {}
+    if effective_state == "LAST_SESSION" and use_nse_settled_quote:
+        nse_settled = _fetch_nse_settled_all_indices(session_dt)
+
+    # India VIX snapshot:
+    # - LIVE / SETTLING: track intraday 5m VIX when active
+    # - LAST_SESSION: match settled EOD VIX when SQLite is caught up; otherwise use official settled VIX (NSE/1d), NOT 5m candle
     meta = eod_ctx.get("_META", {})
     vix_val = float(meta.get("vix_val") or 15.0)
     vix_chg_pct = float(meta.get("vix_chg") or 0.0)
     settled_ref_dt = str(meta.get("cash_date") or meta.get("fo_date") or "")
-    vix_5m, vix_dt = _slice_latest_5m_day(_extract_ticker_df(batch_5m, INDIA_VIX_TICKER))
-    vix_prev, _ = _extract_1d_baseline(
-        _extract_ticker_df(batch_1d, INDIA_VIX_TICKER), vix_dt or session_dt
-    )
-    if (
-        not vix_5m.empty
-        and (market_status == "OPEN" or not settled_ref_dt or session_date_str > settled_ref_dt)
-    ):
-        live_vix = float(vix_5m["Close"].iloc[-1])
-        if math.isfinite(live_vix) and live_vix > 0:
-            vix_val = round(live_vix, 2)
-            if vix_prev > 0:
-                vix_chg_pct = round(((vix_val - vix_prev) / vix_prev) * 100.0, 2)
+    vix_df_5m = _extract_ticker_df(batch_5m, INDIA_VIX_TICKER)
+    vix_5m, vix_dt = _slice_latest_5m_day(vix_df_5m)
+    vix_df_1d = _extract_ticker_df(batch_1d, INDIA_VIX_TICKER)
+    vix_prev, _ = _extract_1d_baseline(vix_df_1d, vix_dt or session_dt)
+
+    if effective_state in ("LIVE", "SETTLING"):
+        if not vix_5m.empty:
+            live_vix = float(vix_5m["Close"].iloc[-1])
+            if math.isfinite(live_vix) and live_vix > 0:
+                vix_val = round(live_vix, 2)
+                if vix_prev > 0:
+                    vix_chg_pct = round(((vix_val - vix_prev) / vix_prev) * 100.0, 2)
+    else:
+        if settled_ref_dt and session_date_str <= settled_ref_dt:
+            # SQLite EOD already settled for this session -> exact Navbar/EOD parity
+            pass
+        else:
+            nse_vix = nse_settled.get("INDIAVIX")
+            vix_1d_close, vix_1d_prev = _extract_1d_settled_close(vix_df_1d, session_dt)
+            if nse_vix and nse_vix[0] > 0:
+                vix_val, prev_ref = nse_vix
+                if prev_ref > 0:
+                    vix_chg_pct = round(((vix_val - prev_ref) / prev_ref) * 100.0, 2)
+            elif vix_1d_close > 0:
+                vix_val = vix_1d_close
+                if vix_1d_prev > 0:
+                    vix_chg_pct = round(((vix_val - vix_1d_prev) / vix_1d_prev) * 100.0, 2)
+            elif not vix_5m.empty:
+                live_vix = float(vix_5m["Close"].iloc[-1])
+                if math.isfinite(live_vix) and live_vix > 0:
+                    vix_val = round(live_vix, 2)
+                    if vix_prev > 0:
+                        vix_chg_pct = round(((vix_val - vix_prev) / vix_prev) * 100.0, 2)
 
     # 4 Indices (NIFTY, BANKNIFTY, FINNIFTY, SENSEX)
     indices_cards: list[IntradayIndexCard] = []
     nifty_prev_close = 0.0
     nifty_chg_pct = 0.0
+    index_quote_sources: dict[str, str] = {}
 
     for idx_sym, yf_tk in INTRADAY_INDEX_TICKERS.items():
         day_df, idx_dt = _slice_latest_5m_day(_extract_ticker_df(batch_5m, yf_tk))
-        prev_c, _ = _extract_1d_baseline(
-            _extract_ticker_df(batch_1d, yf_tk), idx_dt or session_dt
-        )
+        df_1d_idx = _extract_ticker_df(batch_1d, yf_tk)
+        prev_c, _ = _extract_1d_baseline(df_1d_idx, idx_dt or session_dt)
         ctx = eod_ctx.get(idx_sym, {})
 
         if day_df.empty:
-            ltp = float(ctx.get("sql_close") or 0.0)
-            prev_c = float(ctx.get("sql_prev_close") or ltp)
             orb_high = None
             orb_low = None
         else:
-            ltp = round(float(day_df["Close"].iloc[-1]), 2)
-            if prev_c <= 0:
-                prev_c = float(ctx.get("sql_prev_close") or ctx.get("sql_close") or ltp)
             orb_high, orb_low = _extract_15m_orb(day_df)
+
+        ltp = 0.0
+        if effective_state == "LAST_SESSION":
+            nse_pair = nse_settled.get(idx_sym)
+            yf_1d_close, yf_1d_prev = _extract_1d_settled_close(df_1d_idx, session_dt)
+            if nse_pair and nse_pair[0] > 0:
+                ltp, nse_prev = nse_pair
+                if nse_prev > 0:
+                    prev_c = nse_prev
+                index_quote_sources[idx_sym] = "nse_allIndices"
+            elif yf_1d_close > 0:
+                ltp = yf_1d_close
+                if yf_1d_prev > 0:
+                    prev_c = yf_1d_prev
+                index_quote_sources[idx_sym] = "yfinance_1d"
+            elif settled_ref_dt == session_date_str and float(ctx.get("sql_close") or 0.0) > 0:
+                ltp = float(ctx["sql_close"])
+                if float(ctx.get("sql_prev_close") or 0.0) > 0:
+                    prev_c = float(ctx["sql_prev_close"])
+                index_quote_sources[idx_sym] = "sqlite_eod"
+            elif not day_df.empty:
+                ltp = round(float(day_df["Close"].iloc[-1]), 2)
+                index_quote_sources[idx_sym] = "yfinance_5m_fallback"
+        else:
+            if not day_df.empty:
+                ltp = round(float(day_df["Close"].iloc[-1]), 2)
+                index_quote_sources[idx_sym] = "yfinance_5m"
+            else:
+                ltp = float(ctx.get("sql_close") or 0.0)
+                prev_c = float(ctx.get("sql_prev_close") or ltp)
+                index_quote_sources[idx_sym] = "sqlite_eod"
+
+        if prev_c <= 0:
+            prev_c = float(ctx.get("sql_prev_close") or ctx.get("sql_close") or ltp)
 
         if ltp <= 0:
             continue
+        ltp = round(ltp, 2)
         prev_c = round(prev_c if prev_c > 0 else ltp, 2)
         chg_pts = round(ltp - prev_c, 2)
         chg_pct = round(((ltp - prev_c) / prev_c) * 100.0, 2) if prev_c > 0 else 0.0
@@ -725,12 +952,16 @@ def _assemble_intraday_pulse_from_frames(
 
         if yf_tk == "^NSEI":
             logger.info(
-                "Intraday 5m parsed %s (%s): %d bars on %s | LTP=%.2f | ORB=[%s, %s] (%s)",
+                "Intraday index %s (%s) [%s/%s]: %d 5m bars on %s | LTP=%.2f (prev=%.2f, %+.2f%%) | ORB=[%s, %s] (%s)",
                 idx_sym,
                 yf_tk,
+                effective_state,
+                index_quote_sources.get(idx_sym, "unknown"),
                 len(day_df),
                 idx_dt or session_dt,
                 ltp,
+                prev_c,
+                chg_pct,
                 orb_high,
                 orb_low,
                 orb_status,
@@ -776,12 +1007,28 @@ def _assemble_intraday_pulse_from_frames(
     sector_items: list[IntradaySectorItem] = []
     for sec_name, yf_tk in SECTOR_TICKERS.items():
         day_df, sec_dt = _slice_latest_5m_day(_extract_ticker_df(batch_5m, yf_tk))
-        prev_c, _ = _extract_1d_baseline(
-            _extract_ticker_df(batch_1d, yf_tk), sec_dt or session_dt
-        )
-        if day_df.empty or prev_c <= 0:
+        df_1d_sec = _extract_ticker_df(batch_1d, yf_tk)
+        prev_c, _ = _extract_1d_baseline(df_1d_sec, sec_dt or session_dt)
+        ltp = 0.0
+        if effective_state == "LAST_SESSION":
+            nse_sec = nse_settled.get(sec_name)
+            yf_1d_close, yf_1d_prev = _extract_1d_settled_close(df_1d_sec, session_dt)
+            if nse_sec and nse_sec[0] > 0:
+                ltp, nse_prev = nse_sec
+                if nse_prev > 0:
+                    prev_c = nse_prev
+            elif yf_1d_close > 0:
+                ltp = yf_1d_close
+                if yf_1d_prev > 0:
+                    prev_c = yf_1d_prev
+            elif not day_df.empty:
+                ltp = round(float(day_df["Close"].iloc[-1]), 2)
+        elif not day_df.empty:
+            ltp = round(float(day_df["Close"].iloc[-1]), 2)
+
+        if ltp <= 0 or prev_c <= 0:
             continue
-        ltp = round(float(day_df["Close"].iloc[-1]), 2)
+        ltp = round(ltp, 2)
         chg_pct = round(((ltp - prev_c) / prev_c) * 100.0, 2)
         sector_items.append(IntradaySectorItem(name=sec_name, ltp=ltp, chg_pct=chg_pct))
     sector_items.sort(key=lambda s: s.chg_pct, reverse=True)
@@ -809,7 +1056,17 @@ def _assemble_intraday_pulse_from_frames(
         if avg_20d_vol <= 0:
             avg_20d_vol = float(ctx.get("sql_avg_vol") or 0.0)
 
-        ltp = round(float(day_df["Close"].iloc[-1]), 2)
+        settled_stk_close, settled_stk_prev = (
+            _extract_1d_settled_close(df_1d_stk, stk_dt)
+            if effective_state == "LAST_SESSION"
+            else (0.0, 0.0)
+        )
+        if effective_state == "LAST_SESSION" and settled_stk_close > 0:
+            ltp = settled_stk_close
+            if settled_stk_prev > 0:
+                prev_c = settled_stk_prev
+        else:
+            ltp = round(float(day_df["Close"].iloc[-1]), 2)
         if ltp <= 0 or prev_c <= 0:
             continue
         prev_c = round(prev_c, 2)
@@ -934,10 +1191,14 @@ def _assemble_intraday_pulse_from_frames(
     )
 
     return IntradayPulseResponse(
-        market_status=market_status,
+        market_status=effective_market_status,
+        session_state=effective_state,
         session_date=session_date_str,
-        last_updated_ist=now_ist_str,
-        session_elapsed_pct=round(session_elapsed_pct, 4),
+        last_updated_ist=data_timestamp_ist,
+        data_timestamp_ist=data_timestamp_ist,
+        fetched_at_ist=fetched_at_ist,
+        price_basis=price_basis,
+        session_elapsed_pct=round(effective_elapsed_pct, 4),
         cache_ttl_sec=int(CACHE_TTL_SEC),
         data_source="yfinance",
         india_vix_value=round(vix_val, 2),
@@ -952,11 +1213,15 @@ def _assemble_intraday_pulse_from_frames(
     )
 
 
-def _build_intraday_pulse_sync() -> IntradayPulseResponse:
+def _build_intraday_pulse_sync(
+    now_ist_override: datetime | None = None,
+    use_nse_settled_quote: bool = True,
+) -> IntradayPulseResponse:
     """Execute the 2 batched yfinance downloads, fuse with settled EOD SQLite context, or fall back cleanly."""
-    now_ist = datetime.now(IST)
+    now_ist = now_ist_override or datetime.now(IST)
+    session_state = get_ist_session_state(now_ist)
     market_status, session_elapsed_pct = get_ist_market_status(now_ist)
-    now_ist_str = now_ist.strftime("%H:%M:%S IST")
+    fetched_at_ist = now_ist.strftime("%H:%M:%S IST")
 
     n50_weights, _ = get_nifty50_weights_map()
     if not n50_weights:
@@ -1003,8 +1268,11 @@ def _build_intraday_pulse_sync() -> IntradayPulseResponse:
                 n50_weights=n50_weights,
                 eod_ctx=eod_ctx,
                 market_status=market_status,
+                session_state=session_state,
                 session_elapsed_pct=session_elapsed_pct,
-                now_ist_str=now_ist_str,
+                fetched_at_ist=fetched_at_ist,
+                now_ist_date=now_ist.date(),
+                use_nse_settled_quote=use_nse_settled_quote,
             )
             if payload is not None:
                 return payload
@@ -1015,8 +1283,9 @@ def _build_intraday_pulse_sync() -> IntradayPulseResponse:
         n50_weights=n50_weights,
         eod_ctx=eod_ctx,
         market_status=market_status,
+        session_state="LAST_SESSION",
         session_elapsed_pct=session_elapsed_pct,
-        now_ist_str=now_ist_str,
+        fetched_at_ist=fetched_at_ist,
     )
 
 

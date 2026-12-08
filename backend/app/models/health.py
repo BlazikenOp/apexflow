@@ -20,4 +20,11 @@ class HealthResponse(BaseModel):
     market_date: str
     data_mode: str
     market_status: Literal["OPEN", "CLOSED"] = "CLOSED"
+    session_state: Literal["LIVE", "SETTLING", "LAST_SESSION"] = "LAST_SESSION"
+    eod_status: Literal["UPDATED", "STALE", "MOCK"] = "STALE"
+    expected_market_date: str | None = None
+    sessions_behind: int = 0
+    last_sync_attempt_ist: str | None = None
+    last_sync_ok: bool | None = None
+    last_sync_error: str | None = None
     india_vix: IndiaVIXInfo | None = None

@@ -315,12 +315,22 @@ export function IntradayMarketPulseTab({
 
         {/* Status Bar Row: Session Timestamp | Nifty 50 Breadth | Nifty vs VIX Regime */}
         <div className="flex flex-col gap-3 bg-black/40 px-5 py-2.5 lg:flex-row lg:items-center lg:justify-between">
-          {/* Far Left: Session & Updated Timestamp */}
-          <div className="flex items-center gap-1.5 text-[11px] tabular-nums text-[#8A93A5]">
+          {/* Far Left: Session & Exchange-Anchored Data Timestamp */}
+          <div
+            className="flex items-center gap-1.5 text-[11px] tabular-nums text-[#8A93A5]"
+            title={
+              data.fetched_at_ist
+                ? `Fetched from upstream at ${data.fetched_at_ist}`
+                : undefined
+            }
+          >
             <Clock className="h-3.5 w-3.5 shrink-0" />
             <span>
-              Session: <strong className="text-[#E5E7EB]">{data.session_date}</strong> ·
-              Updated <strong className="text-[#E5E7EB]">{data.last_updated_ist}</strong>
+              Session:{" "}
+              <strong className="text-[#E5E7EB]">{data.session_date}</strong> ·{" "}
+              <strong className="text-[#E5E7EB]">
+                {data.data_timestamp_ist || `Updated ${data.last_updated_ist}`}
+              </strong>
             </span>
           </div>
 
