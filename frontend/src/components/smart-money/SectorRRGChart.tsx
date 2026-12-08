@@ -64,6 +64,7 @@ export function SectorRRGChart({
     Record<string, SectorStockItem[]>
   >({});
   const [loadingSector, setLoadingSector] = useState<string | null>(null);
+  const tailLength = sectors[0]?.tail.length || 10;
 
   const groupedSectors = useMemo(() => {
     const groups: Record<RRGQuadrant, SectorRRGItem[]> = {
@@ -370,7 +371,7 @@ export function SectorRRGChart({
     >
       {/* Left 8 Cols: Apache ECharts RRG Plot */}
       <div className="flex flex-col rounded-lg border border-[#1E2430] bg-[#0E1117] lg:col-span-8 lg:h-[600px]">
-        <div className="flex items-center justify-between border-b border-[#1E2430] px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2430] px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Compass className="h-4 w-4 text-[#F59E0B]" />
             <h2 className="text-[14px] font-semibold tracking-tight text-[#F5F5F5]">
@@ -379,10 +380,37 @@ export function SectorRRGChart({
             <InfoTooltip
               title="Sector Rotation (RRG)"
               align="left"
-              content="Shows which Nifty sectors are gaining or losing strength vs. Nifty 50. Watch Blue (Improving) sectors moving into Green (Leading)."
+              wide
+              content={
+                <div className="space-y-1.5">
+                  <p>
+                    Tracks short-term{" "}
+                    <strong className="font-semibold text-[#F5F5F5]">
+                      daily EOD
+                    </strong>{" "}
+                    sector rotation vs. Nifty 50 (not weekly bars), computed
+                    over a 3-month daily close window.
+                  </p>
+                  <p>
+                    Both{" "}
+                    <strong className="font-semibold text-[#F5F5F5]">
+                      RS-Ratio
+                    </strong>{" "}
+                    and{" "}
+                    <strong className="font-semibold text-[#F5F5F5]">
+                      RS-Momentum
+                    </strong>{" "}
+                    use a 10-session SMA normalized to 100 with 3-session EMA
+                    smoothing, plotting a {tailLength}-session tail.
+                  </p>
+                  <p className="text-[#CBD5E1]">
+                    Watch Blue (Improving) sectors moving into Green (Leading).
+                  </p>
+                </div>
+              }
             />
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {isolatedSector && (
               <button
                 type="button"
@@ -393,7 +421,9 @@ export function SectorRRGChart({
               </button>
             )}
             <span className="text-[11px] font-medium text-[#8A93A5]">
-              vs <span className="font-semibold text-[#F5F5F5]">{benchmark}</span>
+              vs{" "}
+              <span className="font-semibold text-[#F5F5F5]">{benchmark}</span>{" "}
+              · Daily · 10D SMA / 3D EMA · {tailLength}-session tail
             </span>
           </div>
         </div>
@@ -429,7 +459,8 @@ export function SectorRRGChart({
             <InfoTooltip
               title="RS-Ratio & Momentum"
               align="right"
-              content="RS-Ratio above 100 means the sector is beating Nifty 50. Mom above 100 means its momentum is rising."
+              wide
+              content="Daily EOD calculation (10-session SMA normalized to 100 with 3-session EMA smoothing). RS-Ratio above 100 means the sector is beating Nifty 50; Mom above 100 means its relative momentum is rising."
             />
           </div>
         </div>

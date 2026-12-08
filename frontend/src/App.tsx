@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Clock } from "lucide-react";
 import {
   TopHeader,
   type ApiConnectionState,
@@ -303,7 +304,7 @@ export function App() {
         onRefreshIntraday={() => void loadIntradayPulse(true, false)}
       />
 
-      <main className="mx-auto max-w-[1440px] px-4 py-6 xl:px-6">
+      <main className="mx-auto max-w-[1440px] px-4 pt-4 pb-6 xl:px-6">
         {syncNotice && (
           <div
             role="status"
@@ -357,6 +358,44 @@ export function App() {
             </button>
           </div>
         )}
+
+        <div
+          role="note"
+          aria-label={
+            workspace === "eod"
+              ? "EOD data update schedule"
+              : "Intraday refresh and EOD baseline schedule"
+          }
+          className="mb-3.5 flex items-start gap-2 rounded-md border border-[#1E2430] bg-[#0B0E14] px-3.5 py-2 text-[11px] leading-[16px] text-[#94A3B8]"
+        >
+          <Clock
+            aria-hidden="true"
+            className="mt-[1px] h-3.5 w-3.5 shrink-0 text-[#8A93A5]"
+          />
+          {workspace === "eod" ? (
+            <p className="min-w-0">
+              EOD data updates automatically{" "}
+              <span className="font-medium text-[#E5E7EB]">
+                Mon–Fri at ~7:15 PM IST
+              </span>{" "}
+              (retry 8:00 PM IST) once NSE/BSE publish finalized post-clearing
+              Cash Delivery, F&amp;O Bhavcopy, and Participant OI files.
+            </p>
+          ) : (
+            <p className="min-w-0">
+              Intraday prices, VWAP, 15m ORB, RVOL, breadth, and momentum
+              refresh every{" "}
+              <span className="font-medium text-[#E5E7EB]">
+                3 min (9:15 AM – 3:30 PM IST)
+              </span>{" "}
+              and lock to official settled closes after{" "}
+              <span className="font-medium text-[#E5E7EB]">3:45 PM IST</span>.
+              Settled OI Walls, 1σ Move (ATM IV), VIX Percentile, and Nifty 50
+              weights come from the latest finalized EOD session (~7:15 PM IST),
+              with RVOL benchmarked against 20D EOD volume baselines.
+            </p>
+          )}
+        </div>
 
         {workspace === "eod" ? (
           eodTab === "smart-money" ? (
