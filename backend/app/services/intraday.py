@@ -32,7 +32,11 @@ from app.services.analytics import (
     get_nifty50_weights_map,
     is_nse_trading_day,
 )
-from app.services.exchange_sync import CHROME_HEADERS, SECTOR_TICKERS
+from app.services.exchange_sync import (
+    CHROME_HEADERS,
+    SECTOR_TICKERS,
+    parse_nse_ind_close_all,
+)
 from app.services.iv_engine import compute_benchmark_atm_ivs_from_db
 from app.services.weight_constants import STATIC_NIFTY50_WEIGHTS
 
@@ -245,18 +249,22 @@ def _load_settled_eod_context(
             "cash_closes": {},
             "cash_prev_closes": {},
             "index_closes": {},
+            "fo_index_closes": {},
+            "spot_index_closes": {},
         }
         for sym in target_syms
     }
     cash_dates: list[str] = []
+    fo_dates: list[str] = []
     index_dates: list[str] = []
     sector_closes: dict[str, dict[str, float]] = {}
 
     with get_connection() as conn:
-        fo_date_row = conn.execute(
-            "SELECT MAX(trade_date) AS d FROM fo_contracts"
-        ).fetchone()
-        fo_date = str(fo_date_row["d"]) if fo_date_row and fo_date_row["d"] else None
+        fo_date_rows = conn.execute(
+            "SELECT DISTINCT trade_date FROM fo_contracts ORDER BY trade_date DESC LIMIT 10"
+        ).fetchall()
+        fo_dates = [str(r["trade_date"]) for r in fo_date_rows if r["trade_date"]]
+        fo_date = fo_dates[0] if fo_dates else None
 
         cash_date_rows = conn.execute(
             "SELECT DISTINCT trade_date FROM cash_delivery ORDER BY trade_date DESC LIMIT 10"
@@ -319,7 +327,7 @@ def _load_settled_eod_context(
                 if sym in context:
                     context[sym]["sql_avg_vol"] = float(ar["avg_vol"] or 0.0)
 
-        # Recent index & India VIX closes from index_history
+        # Recent index & India VIX closes from index_history, cross-checked against fo_contracts & index_spot_daily
         idx_hist_rows = conn.execute(
             """
             SELECT symbol, trade_date, close_price
@@ -332,26 +340,73 @@ def _load_settled_eod_context(
             ORDER BY symbol ASC, rn ASC
             """
         ).fetchall()
-        idx_hist_map: dict[str, list[float]] = {}
         idx_dates_seen: set[str] = set()
         idx_and_vix = set(INTRADAY_INDEX_TICKERS.keys()) | {"INDIAVIX"}
         for ir in idx_hist_rows:
             sym = str(ir["symbol"]).upper()
             dt_str = str(ir["trade_date"])
-            val = float(ir["close_price"] or 0.0)
-            idx_hist_map.setdefault(sym, []).append(val)
+            val = round(float(ir["close_price"] or 0.0), 2)
             if dt_str:
                 idx_dates_seen.add(dt_str)
             if sym in idx_and_vix and dt_str and val > 0:
-                entry = context.setdefault(sym, {"index_closes": {}})
+                entry = context.setdefault(sym, {"index_closes": {}, "fo_index_closes": {}, "spot_index_closes": {}})
                 entry.setdefault("index_closes", {})[dt_str] = val
+
+        bench_keys = tuple(INTRADAY_INDEX_TICKERS.keys())
+        bench_ph = ", ".join("?" for _ in bench_keys)
+        fo_spot_rows = conn.execute(
+            f"""
+            SELECT trade_date, symbol, MAX(underlying_price) AS spot_close
+            FROM fo_contracts
+            WHERE instrument IN ('IDO', 'IDF') AND underlying_price > 0
+              AND symbol IN ({bench_ph})
+            GROUP BY trade_date, symbol
+            ORDER BY trade_date DESC
+            """,
+            bench_keys,
+        ).fetchall()
+        for fr in fo_spot_rows:
+            sym = str(fr["symbol"]).upper()
+            dt_str = str(fr["trade_date"])
+            val = round(float(fr["spot_close"] or 0.0), 2)
+            if sym in context and dt_str and val > 0:
+                context[sym].setdefault("fo_index_closes", {})[dt_str] = val
+                idx_dates_seen.add(dt_str)
+
+        spot_daily_rows = conn.execute(
+            f"""
+            SELECT symbol, trade_date, close_price
+            FROM (
+                SELECT symbol, trade_date, close_price,
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+                FROM index_spot_daily
+                WHERE symbol IN ({bench_ph})
+            )
+            WHERE rn <= 5
+            """,
+            bench_keys,
+        ).fetchall()
+        for sdr in spot_daily_rows:
+            sym = str(sdr["symbol"]).upper()
+            dt_str = str(sdr["trade_date"])
+            val = round(float(sdr["close_price"] or 0.0), 2)
+            if sym in context and dt_str and val > 0:
+                context[sym].setdefault("spot_index_closes", {})[dt_str] = val
+                idx_dates_seen.add(dt_str)
+
         index_dates = sorted(idx_dates_seen, reverse=True)
         for idx_sym in INTRADAY_INDEX_TICKERS.keys():
-            closes = idx_hist_map.get(idx_sym, [])
-            if closes:
-                context[idx_sym]["sql_close"] = closes[0]
+            merged_idx: dict[str, float] = {}
+            merged_idx.update(context[idx_sym].get("index_closes") or {})
+            merged_idx.update(context[idx_sym].get("spot_index_closes") or {})
+            merged_idx.update(context[idx_sym].get("fo_index_closes") or {})
+            ordered_closes = [
+                merged_idx[dt] for dt in sorted(merged_idx.keys(), reverse=True)
+            ]
+            if ordered_closes:
+                context[idx_sym]["sql_close"] = ordered_closes[0]
                 context[idx_sym]["sql_prev_close"] = (
-                    closes[1] if len(closes) > 1 else closes[0]
+                    ordered_closes[1] if len(ordered_closes) > 1 else ordered_closes[0]
                 )
 
         # Recent sector closes from sector_rrg
@@ -468,6 +523,7 @@ def _load_settled_eod_context(
             "vix_val": float(meta.get("india_vix_value") or 15.06),
             "vix_chg": float(meta.get("india_vix_chg_pct") or 0.0),
             "cash_dates": cash_dates,
+            "fo_dates": fo_dates,
             "index_dates": index_dates,
             "sector_closes": sector_closes,
         }
@@ -583,20 +639,22 @@ def _resolve_consensus_t1_date(
 
     meta = eod_ctx.get("_META", {})
     db_prior_dates: list[date] = []
-    for raw_dt in meta.get("cash_dates") or []:
+    for raw_dt in [*(meta.get("cash_dates") or []), *(meta.get("fo_dates") or [])]:
         try:
             parsed = date.fromisoformat(str(raw_dt)[:10])
             if parsed < session_dt:
                 db_prior_dates.append(parsed)
         except ValueError:
             continue
-    if not db_prior_dates and meta.get("cash_date"):
-        try:
-            parsed = date.fromisoformat(str(meta["cash_date"])[:10])
-            if parsed < session_dt:
-                db_prior_dates.append(parsed)
-        except ValueError:
-            pass
+    if not db_prior_dates:
+        for fallback_key in ("cash_date", "fo_date"):
+            if meta.get(fallback_key):
+                try:
+                    parsed = date.fromisoformat(str(meta[fallback_key])[:10])
+                    if parsed < session_dt:
+                        db_prior_dates.append(parsed)
+                except ValueError:
+                    pass
     db_t1 = max(db_prior_dates) if db_prior_dates else None
 
     if yf_t1 is not None and db_t1 is not None:
@@ -682,7 +740,7 @@ def _extract_1d_settled_close(
     session_dt: date,
     expected_prev_dt: date | None = None,
 ) -> tuple[float, float]:
-    """Return (settled_close, prior_day_close) from daily 1d bars matching session_dt."""
+    """Return (settled_close, prior_day_close) from daily 1d bars strictly validated against session_dt and T-1."""
     norm = _normalize_1d_index_dates(df_1d)
     if norm.empty:
         return 0.0, 0.0
@@ -693,11 +751,9 @@ def _extract_1d_settled_close(
     if not math.isfinite(settled) or settled <= 0:
         return 0.0, 0.0
     prior = norm[norm["_trade_date"] < session_dt]
-    if expected_prev_dt is not None:
-        prior_exact = prior[prior["_trade_date"] == expected_prev_dt]
-        prev_close = float(prior_exact["Close"].iloc[-1]) if not prior_exact.empty else 0.0
-    else:
-        prev_close = float(prior["Close"].iloc[-1]) if not prior.empty else 0.0
+    prev_target = expected_prev_dt or _expected_prev_nse_trading_day(session_dt)
+    prior_exact = prior[prior["_trade_date"] == prev_target]
+    prev_close = float(prior_exact["Close"].iloc[-1]) if not prior_exact.empty else 0.0
     if not math.isfinite(prev_close) or prev_close <= 0:
         return round(settled, 2), 0.0
     return round(settled, 2), round(prev_close, 2)
@@ -726,13 +782,16 @@ def _pick_latest_5m_timestamp(
     return latest_ts
 
 
-_NSE_ALL_INDICES_KEY_MAP: dict[str, str] = {
-    "NIFTY 50": "NIFTY",
-    "NIFTY BANK": "BANKNIFTY",
-    "NIFTY FINANCIAL SERVICES": "FINNIFTY",
-    "INDIA VIX": "INDIAVIX",
-    **{k: k for k in SECTOR_TICKERS.keys()},
+_NSE_ALL_INDICES_KEY_MAP: dict[str, tuple[str, ...]] = {
+    "NIFTY 50": ("NIFTY",),
+    "NIFTY BANK": ("BANKNIFTY", "NIFTY BANK"),
+    "NIFTY FINANCIAL SERVICES": ("FINNIFTY",),
+    "INDIA VIX": ("INDIAVIX",),
 }
+for _sec_name in SECTOR_TICKERS.keys():
+    _existing_keys = _NSE_ALL_INDICES_KEY_MAP.get(_sec_name, ())
+    if _sec_name not in _existing_keys:
+        _NSE_ALL_INDICES_KEY_MAP[_sec_name] = (*_existing_keys, _sec_name)
 
 
 def _parse_nse_timestamp(raw_ts: str) -> datetime | None:
@@ -804,8 +863,8 @@ def _fetch_nse_all_indices_quotes(
     quotes: dict[str, tuple[float, float]] = {}
     for entry in payload.get("data", []):
         raw_name = str(entry.get("index") or "").strip().upper()
-        mapped = _NSE_ALL_INDICES_KEY_MAP.get(raw_name)
-        if not mapped:
+        mapped_keys = _NSE_ALL_INDICES_KEY_MAP.get(raw_name, ())
+        if not mapped_keys:
             continue
         try:
             last_v = float(entry.get("last") or 0.0)
@@ -813,11 +872,50 @@ def _fetch_nse_all_indices_quotes(
         except (TypeError, ValueError):
             continue
         if last_v > 0:
-            quotes[mapped] = (
+            pair = (
                 round(last_v, 2),
                 round(prev_v, 2) if prev_v > 0 else 0.0,
             )
+            for mapped in mapped_keys:
+                quotes[mapped] = pair
     return quotes
+
+
+def _fetch_nse_ind_close_all_t1(target_t1: date) -> dict[str, float]:
+    """Fetch official NSE daily index & sector closes for target_t1 from ind_close_all CSV."""
+    ddmmyyyy = target_t1.strftime("%d%m%Y")
+    url = f"https://nsearchives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv"
+    req_headers = {
+        **CHROME_HEADERS,
+        "Accept": "text/csv,application/csv,text/plain,*/*",
+        "Referer": "https://www.nseindia.com/",
+    }
+    try:
+        with httpx.Client(
+            headers=req_headers, timeout=4.5, follow_redirects=True
+        ) as client:
+            resp = client.get(url)
+            if resp.status_code in (401, 403):
+                try:
+                    client.get("https://www.nseindia.com", timeout=3.0)
+                except Exception:
+                    pass
+                resp = client.get(url)
+            if resp.status_code != 200 or not resp.text:
+                logger.info(
+                    "NSE ind_close_all for %s returned HTTP %s.",
+                    target_t1.isoformat(),
+                    resp.status_code if resp is not None else "error",
+                )
+                return {}
+            idx_map, sec_map = parse_nse_ind_close_all(resp.text, target_t1)
+            merged: dict[str, float] = {}
+            merged.update(idx_map)
+            merged.update(sec_map)
+            return merged
+    except Exception as exc:
+        logger.info("NSE ind_close_all fetch failed for %s: %s", target_t1.isoformat(), exc)
+        return {}
 
 
 def _fetch_nse_settled_all_indices(
@@ -876,7 +974,10 @@ def _fetch_nse_equity_prev_closes(
 
 
 def _fetch_single_ticker_t1_close(
-    yf_tk: str, target_t1: date, session_dt: date
+    yf_tk: str,
+    target_t1: date,
+    session_dt: date,
+    allow_fast_info: bool = False,
 ) -> float:
     """Single-ticker yfinance lookup for target_t1 close when batch_1d omitted T-1."""
     try:
@@ -889,8 +990,13 @@ def _fetch_single_ticker_t1_close(
                 val = float(exact["Close"].iloc[-1])
                 if math.isfinite(val) and val > 0:
                     return round(val, 2)
-            # Only trust fast_info.regular_market_previous_close when session_dt is confirmed active
-            if not norm[norm["_trade_date"] == session_dt].empty:
+            # Never trust undated fast_info.regular_market_previous_close in LAST_SESSION / SETTLING
+            # or when Yahoo already returned prior daily bars that skipped target_t1 (prevents T-2 leak).
+            if (
+                allow_fast_info
+                and not norm[norm["_trade_date"] == session_dt].empty
+                and norm[norm["_trade_date"] < session_dt].empty
+            ):
                 reg_prev = getattr(tk.fast_info, "regular_market_previous_close", None)
                 if reg_prev is not None:
                     val = float(reg_prev)
@@ -901,6 +1007,100 @@ def _fetch_single_ticker_t1_close(
     return 0.0
 
 
+def _is_duplicate_prior_close(
+    closes_map: dict[str, Any], target_dt_str: str, val: float
+) -> bool:
+    """Return True when target_dt_str matches the immediately preceding stored date's close (ffill artifact)."""
+    if not isinstance(closes_map, dict) or val <= 0:
+        return False
+    prior_dates = [str(d) for d in closes_map.keys() if str(d) < target_dt_str]
+    if not prior_dates:
+        return False
+    prev_dt = max(prior_dates)
+    prev_val = float(closes_map.get(prev_dt) or 0.0)
+    return prev_val > 0 and round(prev_val, 2) == round(val, 2)
+
+
+def _resolve_sql_t1_with_suspicion(
+    eod_ctx: dict[str, Any],
+    key: str,
+    target_t1: date,
+    kind: Literal["cash", "index", "sector"],
+) -> tuple[float, float]:
+    """Return (authoritative_t1_close, suspect_duplicate_t1_close) from SQLite EOD context."""
+    t1_str = target_t1.isoformat()
+    meta = eod_ctx.get("_META", {})
+
+    if kind == "sector":
+        sec_map = (meta.get("sector_closes") or {}).get(key) or {}
+        val = round(float(sec_map.get(t1_str) or 0.0), 2)
+        if val <= 0:
+            return 0.0, 0.0
+        if _is_duplicate_prior_close(sec_map, t1_str, val):
+            logger.warning(
+                "Suspicious duplicate T-1 close in sector_rrg for %s on %s (%.2f == T-2); cross-checking.",
+                key,
+                t1_str,
+                val,
+            )
+            return 0.0, val
+        return val, 0.0
+
+    ctx = eod_ctx.get(key, {})
+    if kind == "cash":
+        closes_map = ctx.get("cash_closes")
+        if isinstance(closes_map, dict):
+            val = float(closes_map.get(t1_str) or 0.0)
+            return (round(val, 2), 0.0) if val > 0 else (0.0, 0.0)
+        if str(meta.get("cash_date") or "") == t1_str:
+            val = float(ctx.get("sql_close") or 0.0)
+            return (round(val, 2), 0.0) if val > 0 else (0.0, 0.0)
+        return 0.0, 0.0
+
+    fo_map = ctx.get("fo_index_closes") if isinstance(ctx.get("fo_index_closes"), dict) else {}
+    spot_map = ctx.get("spot_index_closes") if isinstance(ctx.get("spot_index_closes"), dict) else {}
+    idx_map = ctx.get("index_closes") if isinstance(ctx.get("index_closes"), dict) else {}
+
+    fo_val = round(float(fo_map.get(t1_str) or 0.0), 2)
+    spot_val = round(float(spot_map.get(t1_str) or 0.0), 2)
+    idx_val = round(float(idx_map.get(t1_str) or 0.0), 2)
+
+    if fo_val > 0:
+        if idx_val > 0 and abs(idx_val - fo_val) > 0.05:
+            logger.warning(
+                "T-1 index_history mismatch for %s on %s (index_history=%.2f vs fo_bhavcopy=%.2f); using fo_bhavcopy.",
+                key,
+                t1_str,
+                idx_val,
+                fo_val,
+            )
+        return fo_val, 0.0
+
+    if spot_val > 0:
+        if idx_val > 0 and abs(idx_val - spot_val) > 0.05:
+            logger.warning(
+                "T-1 index_history mismatch for %s on %s (index_history=%.2f vs index_spot_daily=%.2f); using index_spot_daily.",
+                key,
+                t1_str,
+                idx_val,
+                spot_val,
+            )
+        return spot_val, 0.0
+
+    if idx_val > 0:
+        if _is_duplicate_prior_close(idx_map, t1_str, idx_val):
+            logger.warning(
+                "Suspicious duplicate T-1 close in index_history for %s on %s (%.2f == T-2); cross-checking.",
+                key,
+                t1_str,
+                idx_val,
+            )
+            return 0.0, idx_val
+        return idx_val, 0.0
+
+    return 0.0, 0.0
+
+
 def _get_sql_t1_close(
     eod_ctx: dict[str, Any],
     key: str,
@@ -908,35 +1108,8 @@ def _get_sql_t1_close(
     kind: Literal["cash", "index", "sector"],
 ) -> float:
     """Return authoritative SQLite EOD close for target_t1 if synced, else 0.0."""
-    t1_str = target_t1.isoformat()
-    meta = eod_ctx.get("_META", {})
-
-    if kind == "sector":
-        val = float((meta.get("sector_closes") or {}).get(key, {}).get(t1_str) or 0.0)
-        return round(val, 2) if val > 0 else 0.0
-
-    ctx = eod_ctx.get(key, {})
-    if kind == "cash":
-        closes_map = ctx.get("cash_closes")
-        if isinstance(closes_map, dict):
-            val = float(closes_map.get(t1_str) or 0.0)
-            return round(val, 2) if val > 0 else 0.0
-        if str(meta.get("cash_date") or "") == t1_str:
-            val = float(ctx.get("sql_close") or 0.0)
-            return round(val, 2) if val > 0 else 0.0
-        return 0.0
-
-    closes_map = ctx.get("index_closes")
-    if isinstance(closes_map, dict):
-        val = float(closes_map.get(t1_str) or 0.0)
-        return round(val, 2) if val > 0 else 0.0
-    if str(meta.get("cash_date") or "") == t1_str:
-        if key == "INDIAVIX":
-            val = float(meta.get("vix_val") or 0.0)
-        else:
-            val = float(ctx.get("sql_close") or 0.0)
-        return round(val, 2) if val > 0 else 0.0
-    return 0.0
+    val, _ = _resolve_sql_t1_with_suspicion(eod_ctx, key, target_t1, kind)
+    return val
 
 
 def _build_eod_fallback_pulse(
@@ -1020,6 +1193,17 @@ def _build_eod_fallback_pulse(
         sec_pair.setdefault(str(sr["sector"]), []).append(float(sr["close_price"] or 0.0))
     for sec_name in SECTOR_TICKERS.keys():
         vals = sec_pair.get(sec_name, [])
+        if sec_name == "NIFTY BANK":
+            bn_card = next((c for c in indices_cards if c.symbol == "BANKNIFTY"), None)
+            if bn_card is not None and (not vals or len(vals) < 2 or round(vals[0], 2) == round(vals[1], 2)):
+                sector_items.append(
+                    IntradaySectorItem(
+                        name=sec_name,
+                        ltp=bn_card.ltp,
+                        chg_pct=bn_card.chg_pct,
+                    )
+                )
+                continue
         if vals:
             cur_v = round(vals[0], 2)
             prv_v = vals[1] if len(vals) > 1 and vals[1] > 0 else cur_v
@@ -1131,35 +1315,71 @@ def _resolve_missing_t1_fallbacks(
     missing_indices: list[tuple[str, str]],
     missing_stocks: list[tuple[str, str]],
     batch_5m: pd.DataFrame,
+    batch_1d: pd.DataFrame,
     session_dt: date,
     target_t1: date,
     nse_settled: dict[str, tuple[float, float]],
     use_nse_quote: bool,
     allow_single_ticker_fallback: bool,
+    allow_fast_info: bool = False,
+    fetch_live_all_indices: bool = True,
 ) -> tuple[dict[str, float], dict[str, float]]:
-    """Resolve missing T-1 prev_close values via NSE quotes, single-ticker yfinance, or 5m T-1 close."""
+    """Resolve missing T-1 prev_close values via NSE ind_close_all, NSE quotes, target_t1 batch_1d, single-ticker, or 5m close."""
     resolved_idx: dict[str, float] = {}
     resolved_stk: dict[str, float] = {}
 
     if missing_indices:
+        ind_all_t1: dict[str, float] = {}
+        if use_nse_quote and any(k != "SENSEX" for k, _ in missing_indices):
+            ind_all_t1 = _fetch_nse_ind_close_all_t1(target_t1)
+
+        after_ind_all: list[tuple[str, str]] = []
+        for key, yf_tk in missing_indices:
+            val = ind_all_t1.get(key, 0.0)
+            if val > 0:
+                resolved_idx[key] = val
+            else:
+                after_ind_all.append((key, yf_tk))
+
         nse_quotes = dict(nse_settled)
-        if use_nse_quote and any(k not in nse_quotes or nse_quotes[k][1] <= 0 for k, _ in missing_indices):
+        if (
+            after_ind_all
+            and use_nse_quote
+            and fetch_live_all_indices
+            and any(k not in nse_quotes or nse_quotes[k][1] <= 0 for k, _ in after_ind_all)
+        ):
             live_quotes = _fetch_nse_all_indices_quotes(session_dt, require_settled_close=False)
             for k, pair in live_quotes.items():
                 if pair[1] > 0:
                     nse_quotes[k] = pair
-        still_missing_idx: list[tuple[str, str]] = []
-        for key, yf_tk in missing_indices:
+
+        after_nse_quote: list[tuple[str, str]] = []
+        for key, yf_tk in after_ind_all:
             pair = nse_quotes.get(key)
             if pair and pair[1] > 0:
                 resolved_idx[key] = pair[1]
+            else:
+                after_nse_quote.append((key, yf_tk))
+
+        still_missing_idx: list[tuple[str, str]] = []
+        for key, yf_tk in after_nse_quote:
+            df_1d = _extract_ticker_df(batch_1d, yf_tk)
+            yf_pc, _ = _extract_1d_baseline(df_1d, session_dt, expected_prev_dt=target_t1)
+            if yf_pc > 0:
+                resolved_idx[key] = round(yf_pc, 2)
             else:
                 still_missing_idx.append((key, yf_tk))
 
         if still_missing_idx and allow_single_ticker_fallback:
             with ThreadPoolExecutor(max_workers=min(6, len(still_missing_idx))) as pool:
                 futs = {
-                    pool.submit(_fetch_single_ticker_t1_close, tk, target_t1, session_dt): (key, tk)
+                    pool.submit(
+                        _fetch_single_ticker_t1_close,
+                        tk,
+                        target_t1,
+                        session_dt,
+                        allow_fast_info,
+                    ): (key, tk)
                     for key, tk in still_missing_idx
                 }
                 for fut, (key, tk) in futs.items():
@@ -1189,7 +1409,13 @@ def _resolve_missing_t1_fallbacks(
         if still_missing_stk and allow_single_ticker_fallback:
             with ThreadPoolExecutor(max_workers=min(6, len(still_missing_stk))) as pool:
                 futs = {
-                    pool.submit(_fetch_single_ticker_t1_close, tk, target_t1, session_dt): (sym, tk)
+                    pool.submit(
+                        _fetch_single_ticker_t1_close,
+                        tk,
+                        target_t1,
+                        session_dt,
+                        allow_fast_info,
+                    ): (sym, tk)
                     for sym, tk in still_missing_stk
                 }
                 for fut, (sym, tk) in futs.items():
@@ -1268,27 +1494,40 @@ def _assemble_intraday_pulse_from_frames(
     )
     t1_str = target_t1.isoformat()
 
-    # Pass 1: Resolve T-1 prev_close authoritatively from SQLite EOD (cash_delivery / index_history / sector_rrg),
-    # falling back to consensus-date-validated yfinance 1d bars ONLY when SQLite lacks T-1.
+    # Pass 1: Resolve T-1 prev_close authoritatively from SQLite EOD
+    # (cash_delivery; fo_bhavcopy + index_spot_daily + index_history; sector_rrg with duplicate guard).
+    # Unresolved or suspect entries fall back to NSE ind_close_all CSV -> target_t1-validated batch_1d/5m.
     meta = eod_ctx.get("_META", {})
-    idx_and_sec_specs: list[tuple[str, str, Literal["index", "sector"]]] = [
-        ("INDIAVIX", INDIA_VIX_TICKER, "index"),
-        *[(sym, tk, "index") for sym, tk in INTRADAY_INDEX_TICKERS.items()],
-        *[(sec, tk, "sector") for sec, tk in SECTOR_TICKERS.items()],
+    idx_specs: list[tuple[str, str]] = [
+        ("INDIAVIX", INDIA_VIX_TICKER),
+        *[(sym, tk) for sym, tk in INTRADAY_INDEX_TICKERS.items()],
     ]
     idx_sec_prev: dict[str, float] = {}
+    suspect_idx_sec: dict[str, float] = {}
     missing_idx_sec: list[tuple[str, str]] = []
-    for key, yf_tk, kind in idx_and_sec_specs:
-        sql_pc = _get_sql_t1_close(eod_ctx, key, target_t1, kind)
+
+    for key, yf_tk in idx_specs:
+        sql_pc, suspect_pc = _resolve_sql_t1_with_suspicion(eod_ctx, key, target_t1, "index")
         if sql_pc > 0:
             idx_sec_prev[key] = sql_pc
-            continue
-        df_1d = _extract_ticker_df(batch_1d, yf_tk)
-        yf_pc, _ = _extract_1d_baseline(df_1d, session_dt, expected_prev_dt=target_t1)
-        if yf_pc > 0:
-            idx_sec_prev[key] = round(yf_pc, 2)
         else:
+            if suspect_pc > 0:
+                suspect_idx_sec[key] = suspect_pc
             missing_idx_sec.append((key, yf_tk))
+
+    if idx_sec_prev.get("BANKNIFTY", 0.0) > 0:
+        idx_sec_prev["NIFTY BANK"] = idx_sec_prev["BANKNIFTY"]
+
+    for sec, yf_tk in SECTOR_TICKERS.items():
+        if sec in idx_sec_prev and idx_sec_prev[sec] > 0:
+            continue
+        sql_pc, suspect_pc = _resolve_sql_t1_with_suspicion(eod_ctx, sec, target_t1, "sector")
+        if sql_pc > 0:
+            idx_sec_prev[sec] = sql_pc
+        else:
+            if suspect_pc > 0:
+                suspect_idx_sec[sec] = suspect_pc
+            missing_idx_sec.append((sec, yf_tk))
 
     stock_prev: dict[str, float] = {}
     stock_avg_vol: dict[str, float] = {}
@@ -1312,20 +1551,37 @@ def _assemble_intraday_pulse_from_frames(
             missing_stocks.append((sym, yf_tk))
 
     if missing_idx_sec or missing_stocks:
+        allow_fast_info = (
+            effective_state == "LIVE"
+            and now_ist_date is not None
+            and session_dt == now_ist_date
+        )
         fb_idx, fb_stk = _resolve_missing_t1_fallbacks(
             missing_indices=missing_idx_sec,
             missing_stocks=missing_stocks,
             batch_5m=batch_5m,
+            batch_1d=batch_1d,
             session_dt=session_dt,
             target_t1=target_t1,
             nse_settled=nse_settled,
             use_nse_quote=use_nse_settled_quote,
             allow_single_ticker_fallback=allow_single_ticker_fallback,
+            allow_fast_info=allow_fast_info,
+            fetch_live_all_indices=(effective_state != "LAST_SESSION"),
         )
         idx_sec_prev.update(fb_idx)
         for sym, val in fb_stk.items():
             stock_prev[sym] = val
             stock_prev_sources[sym] = "fallback_t1"
+
+    for key, suspect_val in suspect_idx_sec.items():
+        if idx_sec_prev.get(key, 0.0) <= 0 and suspect_val > 0:
+            idx_sec_prev[key] = suspect_val
+
+    if idx_sec_prev.get("BANKNIFTY", 0.0) > 0:
+        idx_sec_prev["NIFTY BANK"] = idx_sec_prev["BANKNIFTY"]
+    elif idx_sec_prev.get("NIFTY BANK", 0.0) > 0:
+        idx_sec_prev["BANKNIFTY"] = idx_sec_prev["NIFTY BANK"]
 
     logger.info(
         "Intraday T-1 baseline resolved for session=%s (T-1=%s): stocks[cash_delivery=%d, yf_1d=%d, fallback=%d, unresolved=%d]",
@@ -1392,6 +1648,7 @@ def _assemble_intraday_pulse_from_frames(
     indices_cards: list[IntradayIndexCard] = []
     nifty_prev_close = 0.0
     nifty_chg_pct = 0.0
+    banknifty_ltp = 0.0
     index_quote_sources: dict[str, str] = {}
 
     for idx_sym, yf_tk in INTRADAY_INDEX_TICKERS.items():
@@ -1402,6 +1659,8 @@ def _assemble_intraday_pulse_from_frames(
         prev_c = idx_sec_prev.get(idx_sym, 0.0)
         ctx = eod_ctx.get(idx_sym, {})
         idx_closes_map = ctx.get("index_closes") if isinstance(ctx.get("index_closes"), dict) else {}
+        fo_closes_map = ctx.get("fo_index_closes") if isinstance(ctx.get("fo_index_closes"), dict) else {}
+        spot_closes_map = ctx.get("spot_index_closes") if isinstance(ctx.get("spot_index_closes"), dict) else {}
 
         if day_df.empty:
             orb_high = None
@@ -1412,7 +1671,15 @@ def _assemble_intraday_pulse_from_frames(
         ltp = 0.0
         if effective_state == "LAST_SESSION":
             nse_pair = nse_settled.get(idx_sym)
-            sql_sess_close = float(idx_closes_map.get(session_date_str) or 0.0)
+            raw_idx_sess = float(idx_closes_map.get(session_date_str) or 0.0)
+            if raw_idx_sess > 0 and _is_duplicate_prior_close(idx_closes_map, session_date_str, raw_idx_sess):
+                raw_idx_sess = 0.0
+            sql_sess_close = float(
+                fo_closes_map.get(session_date_str)
+                or spot_closes_map.get(session_date_str)
+                or raw_idx_sess
+                or 0.0
+            )
             yf_1d_close, yf_1d_prev = _extract_1d_settled_close(
                 df_1d_idx, session_dt, expected_prev_dt=target_t1
             )
@@ -1458,6 +1725,10 @@ def _assemble_intraday_pulse_from_frames(
         if idx_sym == "NIFTY":
             nifty_prev_close = prev_c
             nifty_chg_pct = chg_pct
+        elif idx_sym == "BANKNIFTY":
+            banknifty_ltp = ltp
+            idx_sec_prev["BANKNIFTY"] = prev_c
+            idx_sec_prev["NIFTY BANK"] = prev_c
 
         if orb_high is not None and ltp > orb_high:
             orb_status = "ORB High"
@@ -1531,7 +1802,10 @@ def _assemble_intraday_pulse_from_frames(
         ltp = 0.0
         if effective_state == "LAST_SESSION":
             nse_sec = nse_settled.get(sec_name)
-            sql_sec_close = float(sector_closes_meta.get(sec_name, {}).get(session_date_str) or 0.0)
+            sec_map = sector_closes_meta.get(sec_name, {})
+            sql_sec_close = float(sec_map.get(session_date_str) or 0.0)
+            if sql_sec_close > 0 and _is_duplicate_prior_close(sec_map, session_date_str, sql_sec_close):
+                sql_sec_close = 0.0
             yf_1d_close, yf_1d_prev = _extract_1d_settled_close(
                 df_1d_sec, session_dt, expected_prev_dt=target_t1
             )
@@ -1553,6 +1827,9 @@ def _assemble_intraday_pulse_from_frames(
             _, _, bar_c, _ = _extract_1d_session_bar(df_1d_sec, session_dt)
             if bar_c > 0:
                 ltp = bar_c
+
+        if sec_name == "NIFTY BANK" and banknifty_ltp > 0:
+            ltp = banknifty_ltp
 
         if ltp <= 0 or prev_c <= 0:
             continue

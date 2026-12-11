@@ -1,3 +1,4 @@
+import csv
 import io
 import logging
 import math
@@ -66,6 +67,16 @@ INDEX_YF_TICKERS: dict[str, str] = {
     "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
     "BANKEX": "BSE-BANK.BO",
 }
+
+NSE_IND_CLOSE_INDEX_MAP: dict[str, str] = {
+    "NIFTY 50": "NIFTY",
+    "NIFTY BANK": "BANKNIFTY",
+    "NIFTY FINANCIAL SERVICES": "FINNIFTY",
+    "NIFTY MIDCAP SELECT": "MIDCAPNIFTY",
+    "INDIA VIX": "INDIAVIX",
+}
+
+SECTOR_NAMES_UPPER: dict[str, str] = {k.upper(): k for k in SECTOR_TICKERS.keys()}
 
 _SYNC_STATE_LOCK = threading.Lock()
 _SYNC_LOCK = threading.Lock()
@@ -746,13 +757,302 @@ def _extract_index_spots_from_df(
     return [(iso, str(sym), float(val)) for sym, val in grouped.items()]
 
 
+def _parse_nse_index_date(raw_dt: str) -> date | None:
+    cleaned = raw_dt.strip()
+    for fmt in ("%d-%m-%Y", "%d-%b-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(cleaned, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_nse_ind_close_all(
+    csv_text: str, expected_date: date
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Parse NSE ind_close_all_DDMMYYYY.csv into (index_closes, sector_closes) validated for expected_date."""
+    if not csv_text or not csv_text.strip():
+        return {}, {}
+
+    cleaned_text = csv_text.lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(cleaned_text))
+    if not reader.fieldnames:
+        return {}, {}
+
+    col_lookup = {str(c).strip().lower(): str(c) for c in reader.fieldnames if c}
+    name_col = col_lookup.get("index name")
+    date_col = col_lookup.get("index date")
+    close_col = col_lookup.get("closing index value")
+    if not name_col or not date_col or not close_col:
+        return {}, {}
+
+    index_closes: dict[str, float] = {}
+    sector_closes: dict[str, float] = {}
+    saw_any_date = False
+
+    for row in reader:
+        raw_name = str(row.get(name_col) or "").strip().upper()
+        if not raw_name:
+            continue
+        idx_sym = NSE_IND_CLOSE_INDEX_MAP.get(raw_name)
+        sec_name = SECTOR_NAMES_UPPER.get(raw_name)
+        if not idx_sym and not sec_name:
+            continue
+
+        parsed_dt = _parse_nse_index_date(str(row.get(date_col) or ""))
+        if parsed_dt is None:
+            continue
+        saw_any_date = True
+        if parsed_dt != expected_date:
+            continue
+
+        raw_close = str(row.get(close_col) or "").strip()
+        try:
+            val = float(raw_close)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(val) or val <= 0:
+            continue
+        rounded = round(val, 2)
+        if idx_sym:
+            index_closes[idx_sym] = rounded
+        if sec_name:
+            sector_closes[sec_name] = rounded
+
+    if saw_any_date and not index_closes and not sector_closes:
+        logger.warning(
+            "ind_close_all date mismatch or empty target entries for %s",
+            expected_date.isoformat(),
+        )
+    return index_closes, sector_closes
+
+
+def _fetch_nse_ind_close_all(
+    client: httpx.Client, target_date: date
+) -> tuple[dict[str, float], dict[str, float]]:
+    ddmmyyyy = target_date.strftime("%d%m%Y")
+    url = f"https://nsearchives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv"
+    resp = _http_get_with_retry(
+        client,
+        url,
+        label=f"ind_close_all:{target_date.isoformat()}",
+        max_retries=3,
+        extra_headers={
+            "Accept": "text/csv,application/csv,text/plain,*/*",
+            "Referer": "https://www.nseindia.com/",
+        },
+        warmup_on_403=True,
+    )
+    if resp is None or resp.status_code != 200 or not resp.text:
+        return {}, {}
+    return parse_nse_ind_close_all(resp.text, target_date)
+
+
+def _find_dates_needing_official_indices(
+    trading_dates: list[date], latest_date: date, backfill_days: int = 5
+) -> list[date]:
+    """Select recent trading dates needing NSE ind_close_all fetch (new, incomplete, or suspicious duplicate closes)."""
+    candidates: list[date] = []
+    seen_iso: set[str] = set()
+    for td in [latest_date, *trading_dates[:15]]:
+        iso = td.isoformat()
+        if iso not in seen_iso:
+            seen_iso.add(iso)
+            candidates.append(td)
+
+    must_fetch: set[str] = {latest_date.isoformat()}
+    if len(trading_dates) >= 2:
+        must_fetch.add(trading_dates[1].isoformat())
+
+    with get_connection() as conn:
+        sec_rows = conn.execute(
+            """
+            SELECT trade_date, sector, close_price
+            FROM sector_rrg
+            ORDER BY sector ASC, trade_date ASC
+            """
+        ).fetchall()
+        idx_rows = conn.execute(
+            """
+            SELECT trade_date, symbol, close_price
+            FROM index_history
+            WHERE symbol IN ('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCAPNIFTY', 'INDIAVIX')
+            ORDER BY symbol ASC, trade_date ASC
+            """
+        ).fetchall()
+        fo_rows = conn.execute(
+            """
+            SELECT DISTINCT trade_date, symbol, underlying_price
+            FROM fo_contracts
+            WHERE instrument IN ('IDO', 'IDF') AND underlying_price > 0
+              AND symbol IN ('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCAPNIFTY')
+            """
+        ).fetchall()
+
+    sec_by_date: dict[str, dict[str, float]] = {}
+    prev_sec_close: dict[str, float] = {}
+    dup_sec_dates: set[str] = set()
+    for r in sec_rows:
+        dt_str = str(r["trade_date"])
+        sec = str(r["sector"])
+        val = round(float(r["close_price"] or 0.0), 2)
+        sec_by_date.setdefault(dt_str, {})[sec] = val
+        if val > 0 and prev_sec_close.get(sec) == val:
+            dup_sec_dates.add(dt_str)
+        if val > 0:
+            prev_sec_close[sec] = val
+
+    idx_by_date: dict[str, dict[str, float]] = {}
+    prev_idx_close: dict[str, float] = {}
+    dup_idx_dates: set[str] = set()
+    for r in idx_rows:
+        dt_str = str(r["trade_date"])
+        sym = str(r["symbol"])
+        val = round(float(r["close_price"] or 0.0), 2)
+        idx_by_date.setdefault(dt_str, {})[sym] = val
+        if val > 0 and prev_idx_close.get(sym) == val:
+            dup_idx_dates.add(dt_str)
+        if val > 0:
+            prev_idx_close[sym] = val
+
+    fo_by_date: dict[str, dict[str, float]] = {}
+    for r in fo_rows:
+        fo_by_date.setdefault(str(r["trade_date"]), {})[str(r["symbol"])] = round(
+            float(r["underlying_price"]), 2
+        )
+
+    required_sectors = set(SECTOR_TICKERS.keys())
+    required_indices = {"NIFTY", "BANKNIFTY", "FINNIFTY", "INDIAVIX"}
+
+    selected: list[date] = []
+    recent_window = {td.isoformat() for td in trading_dates[: max(1, backfill_days)]}
+    for td in candidates:
+        iso = td.isoformat()
+        if iso in must_fetch or iso in dup_sec_dates or iso in dup_idx_dates:
+            selected.append(td)
+            continue
+        have_secs = set(sec_by_date.get(iso, {}).keys())
+        have_idxs = set(idx_by_date.get(iso, {}).keys())
+        if not required_sectors.issubset(have_secs) or not required_indices.issubset(have_idxs):
+            selected.append(td)
+            continue
+        # Detect any mismatch between index_history and fo_contracts (e.g., NIFTY overwritten by stale Yahoo)
+        fo_map = fo_by_date.get(iso, {})
+        idx_map = idx_by_date.get(iso, {})
+        if any(abs(fo_map[s] - idx_map.get(s, 0.0)) > 0.05 for s in fo_map):
+            selected.append(td)
+            continue
+        if iso in recent_window and len(have_secs) < len(required_sectors):
+            selected.append(td)
+
+    return selected[:15]
+
+
+def _collect_official_nse_index_closes(
+    client: httpx.Client,
+    trading_dates: list[date],
+    latest_date: date,
+    backfill_days: int = 5,
+) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]:
+    """Fetch official NSE ind_close_all closes and merge with fo_contracts underlying_price."""
+    official_index_closes: dict[tuple[str, str], float] = {}
+    official_sector_closes: dict[tuple[str, str], float] = {}
+
+    dates_to_fetch = _find_dates_needing_official_indices(
+        trading_dates, latest_date, backfill_days=backfill_days
+    )
+    for i, td in enumerate(dates_to_fetch):
+        if i > 0:
+            time.sleep(NSE_REQUEST_PAUSE_SEC)
+        idx_map, sec_map = _fetch_nse_ind_close_all(client, td)
+        iso = td.isoformat()
+        for sym, val in idx_map.items():
+            official_index_closes[(iso, sym)] = val
+        for sec, val in sec_map.items():
+            official_sector_closes[(iso, sec)] = val
+
+    # Merge authoritative fo_contracts underlying_price for all benchmark F&O indices
+    with get_connection() as conn:
+        for r in conn.execute(
+            """
+            SELECT DISTINCT trade_date, symbol, underlying_price
+            FROM fo_contracts
+            WHERE instrument IN ('IDO', 'IDF') AND underlying_price > 0
+            """
+        ).fetchall():
+            dt_str = str(r["trade_date"])
+            sym = str(r["symbol"])
+            val = round(float(r["underlying_price"]), 2)
+            official_index_closes[(dt_str, sym)] = val
+            if sym == "BANKNIFTY" and (dt_str, "NIFTY BANK") not in official_sector_closes:
+                official_sector_closes[(dt_str, "NIFTY BANK")] = val
+
+    return official_index_closes, official_sector_closes
+
+
+def _filter_yahoo_series(
+    series: pd.Series,
+    latest_date: date | None = None,
+    official_for_sym: dict[str, float] | None = None,
+    blocked_dates: set[str] | None = None,
+) -> dict[str, float]:
+    """Convert Yahoo Close series to {iso_date: close} without forward-filling or leaking stale T-1 onto T."""
+    raw_by_date: dict[str, float] = {}
+    max_iso = latest_date.isoformat() if latest_date else None
+    blocked = blocked_dates or set()
+    official = official_for_sym or {}
+
+    for idx, val in series.dropna().items():
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fval) or fval <= 0:
+            continue
+        dt_str = pd.Timestamp(idx).date().isoformat()
+        if max_iso and dt_str > max_iso:
+            continue
+        if dt_str in blocked and dt_str not in official:
+            continue
+        raw_by_date[dt_str] = round(fval, 2)
+
+    filtered: dict[str, float] = {}
+    prev_val: float | None = None
+    for dt_str in sorted(raw_by_date.keys()):
+        val = raw_by_date[dt_str]
+        # Never accept an unconfirmed Yahoo close on latest_date if it duplicates T-1
+        if (
+            max_iso
+            and dt_str == max_iso
+            and dt_str not in official
+            and prev_val is not None
+            and round(val, 2) == round(prev_val, 2)
+        ):
+            logger.warning(
+                "Skipping stale Yahoo close %.2f on %s (duplicates prior session).",
+                val,
+                dt_str,
+            )
+            continue
+        filtered[dt_str] = val
+        prev_val = val
+    return filtered
+
+
 def _sync_index_spot_history(
-    client: httpx.Client, trading_dates: list[date]
+    client: httpx.Client,
+    trading_dates: list[date],
+    official_index_closes: dict[tuple[str, str], float] | None = None,
 ) -> int:
     """Store official exchange index spot closes for the latest 2+ trading days."""
     rows_by_key: dict[tuple[str, str], float] = {}
+    latest_date = trading_dates[0] if trading_dates else None
+    official_map = official_index_closes or {}
+    official_by_sym: dict[str, dict[str, float]] = {}
+    for (dt_str, sym), val in official_map.items():
+        official_by_sym.setdefault(sym, {})[dt_str] = val
 
-    # 1) Fetch recent daily closes from yfinance (45d so 20D HV has >=21 trading days)
+    # 1) Fetch recent daily closes from yfinance (45d so 20D HV has >=21 trading days; never ffill)
     try:
         yf_data = yf.download(
             list(INDEX_YF_TICKERS.values()),
@@ -762,17 +1062,39 @@ def _sync_index_spot_history(
         )
         if not yf_data.empty and "Close" in yf_data:
             closes = yf_data["Close"]
+            blocked_dates: set[str] = set()
+            if latest_date is not None and "^NSEI" in closes.columns:
+                latest_iso = latest_date.isoformat()
+                official_nifty = official_by_sym.get("NIFTY", {}).get(latest_iso)
+                if official_nifty and official_nifty > 0:
+                    nsei_clean = {
+                        pd.Timestamp(idx).date().isoformat(): round(float(val), 2)
+                        for idx, val in closes["^NSEI"].dropna().items()
+                        if math.isfinite(float(val)) and float(val) > 0
+                    }
+                    yf_nifty = nsei_clean.get(latest_iso)
+                    if yf_nifty is None or abs(yf_nifty - official_nifty) > official_nifty * 0.0005:
+                        blocked_dates.add(latest_iso)
+
             for sym, ticker in INDEX_YF_TICKERS.items():
                 if ticker in closes.columns:
-                    series = closes[ticker].dropna()
-                    for idx, val in series.items():
-                        dt_str = pd.Timestamp(idx).date().isoformat()
-                        if float(val) > 0:
-                            rows_by_key[(dt_str, sym)] = round(float(val), 2)
+                    filtered = _filter_yahoo_series(
+                        closes[ticker],
+                        latest_date=latest_date,
+                        official_for_sym=official_by_sym.get(sym),
+                        blocked_dates=blocked_dates,
+                    )
+                    for dt_str, val in filtered.items():
+                        rows_by_key[(dt_str, sym)] = val
     except Exception as exc:
         logger.warning("yfinance index spot download partial failure: %s", exc)
 
-    # 2) Extract exact UndrlygPric from latest fo_contracts already stored
+    # 2) Overlay authoritative NSE ind_close_all closes (excluding INDIAVIX from index_spot_daily)
+    for (dt_str, sym), val in official_map.items():
+        if sym != "INDIAVIX" and val > 0:
+            rows_by_key[(dt_str, sym)] = round(float(val), 2)
+
+    # 3) Extract exact UndrlygPric from latest fo_contracts already stored
     with get_connection() as conn:
         for r in conn.execute(
             """
@@ -781,11 +1103,11 @@ def _sync_index_spot_history(
             WHERE instrument IN ('IDO', 'IDF') AND underlying_price > 0
             """
         ).fetchall():
-            rows_by_key[(str(r["trade_date"]), str(r["symbol"]))] = float(
-                r["underlying_price"]
+            rows_by_key[(str(r["trade_date"]), str(r["symbol"]))] = round(
+                float(r["underlying_price"]), 2
             )
 
-    # 3) Ensure previous trading day (trading_dates[1]) has official UndrlygPric for all 6 indices
+    # 4) Ensure previous trading day (trading_dates[1]) has official UndrlygPric for all 6 indices
     if len(trading_dates) >= 2:
         prev_date = trading_dates[1]
         prev_iso = prev_date.isoformat()
@@ -1013,39 +1335,166 @@ def _classify_quadrant(rs_ratio: float, rs_momentum: float) -> str:
     return "Improving"
 
 
-def _sync_sector_rrg() -> int:
+def _sync_sector_rrg(
+    official_index_closes: dict[tuple[str, str], float] | None = None,
+    official_sector_closes: dict[tuple[str, str], float] | None = None,
+    latest_date: date | None = None,
+) -> int:
+    """Compute 15-session sector RRG tails anchored to authoritative NSE ind_close_all / fo_contracts closes."""
+    official_idx_map = official_index_closes or {}
+    official_sec_map = official_sector_closes or {}
+    official_nifty: dict[str, float] = {
+        dt_str: val
+        for (dt_str, sym), val in official_idx_map.items()
+        if sym == "NIFTY" and val > 0
+    }
+    official_by_sec: dict[str, dict[str, float]] = {}
+    for (dt_str, sec), val in official_sec_map.items():
+        if val > 0:
+            official_by_sec.setdefault(sec, {})[dt_str] = val
+
     tickers = ["^NSEI"] + list(SECTOR_TICKERS.values())
-    data = yf.download(tickers, period="3mo", progress=False, auto_adjust=False)
-    if data.empty or "Close" not in data:
-        return 0
+    yf_closes = pd.DataFrame()
+    try:
+        data = yf.download(tickers, period="3mo", progress=False, auto_adjust=False)
+        if data is not None and not data.empty and "Close" in data:
+            yf_closes = data["Close"]
+    except Exception as exc:
+        logger.warning("Sector RRG yfinance download failed (%s); using official/DB closes.", exc)
 
-    closes = data["Close"].ffill().dropna(subset=["^NSEI"])
-    if "^NSEI" not in closes.columns or len(closes) < 20:
-        return 0
+    latest_iso = latest_date.isoformat() if latest_date else None
+    blocked_yahoo_dates: set[str] = set()
+    if latest_iso and "^NSEI" in yf_closes.columns:
+        official_latest_nifty = official_nifty.get(latest_iso)
+        if official_latest_nifty and official_latest_nifty > 0:
+            nsei_raw = {
+                pd.Timestamp(idx).date().isoformat(): round(float(val), 2)
+                for idx, val in yf_closes["^NSEI"].dropna().items()
+                if math.isfinite(float(val)) and float(val) > 0
+            }
+            yf_latest_nifty = nsei_raw.get(latest_iso)
+            if (
+                yf_latest_nifty is None
+                or abs(yf_latest_nifty - official_latest_nifty) > official_latest_nifty * 0.0005
+            ):
+                logger.warning(
+                    "Yahoo ^NSEI lags official NIFTY on %s (yf=%s vs official=%.2f); ignoring Yahoo on %s.",
+                    latest_iso,
+                    yf_latest_nifty,
+                    official_latest_nifty,
+                    latest_iso,
+                )
+                blocked_yahoo_dates.add(latest_iso)
 
-    nifty = closes["^NSEI"]
-    nifty_hist_rows = [
-        (pd.Timestamp(idx).date().isoformat(), "NIFTY", round(float(val), 2))
-        for idx, val in nifty.dropna().tail(60).items()
-        if float(val) > 0
-    ]
-    if nifty_hist_rows:
-        with get_connection() as conn:
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO index_history (
-                    trade_date, symbol, close_price
-                ) VALUES (?, ?, ?)
-                """,
-                nifty_hist_rows,
+    # Build authoritative NIFTY benchmark series without forward-filling
+    nifty_by_date: dict[str, float] = {}
+    if "^NSEI" in yf_closes.columns:
+        nifty_by_date.update(
+            _filter_yahoo_series(
+                yf_closes["^NSEI"],
+                latest_date=latest_date,
+                official_for_sym=official_nifty,
+                blocked_dates=blocked_yahoo_dates,
             )
+        )
+
+    # Backfill older historical NIFTY rows ONLY via INSERT OR IGNORE (never overwrite official closes)
+    if nifty_by_date:
+        hist_insert = [
+            (dt_str, "NIFTY", val)
+            for dt_str, val in sorted(nifty_by_date.items())[-60:]
+            if val > 0 and dt_str != latest_iso
+        ]
+        if hist_insert:
+            with get_connection() as conn:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO index_history (
+                        trade_date, symbol, close_price
+                    ) VALUES (?, ?, ?)
+                    """,
+                    hist_insert,
+                )
+
+    with get_connection() as conn:
+        for r in conn.execute(
+            """
+            SELECT trade_date, close_price
+            FROM index_history
+            WHERE symbol = 'NIFTY'
+            ORDER BY trade_date DESC
+            LIMIT 90
+            """
+        ).fetchall():
+            dt_str = str(r["trade_date"])
+            val = round(float(r["close_price"] or 0.0), 2)
+            if val > 0 and dt_str not in nifty_by_date:
+                nifty_by_date[dt_str] = val
+        for r in conn.execute(
+            """
+            SELECT trade_date, close_price
+            FROM index_spot_daily
+            WHERE symbol = 'NIFTY'
+            ORDER BY trade_date DESC
+            LIMIT 90
+            """
+        ).fetchall():
+            dt_str = str(r["trade_date"])
+            val = round(float(r["close_price"] or 0.0), 2)
+            if val > 0:
+                nifty_by_date[dt_str] = val
+
+        existing_sec_rows = conn.execute(
+            """
+            SELECT sector, trade_date, close_price
+            FROM sector_rrg
+            ORDER BY sector ASC, trade_date ASC
+            """
+        ).fetchall()
+
+    nifty_by_date.update(official_nifty)
+    if len(nifty_by_date) < 20:
+        return 0
+    nifty = pd.Series(nifty_by_date, dtype=float).sort_index()
+    nifty.index = pd.to_datetime(nifty.index)
+
+    db_sec_map: dict[str, dict[str, float]] = {}
+    prev_db_sec_val: dict[str, float] = {}
+    stale_dup_keys: list[tuple[str, str]] = []
+    for sr in existing_sec_rows:
+        sec_n = str(sr["sector"])
+        dt_str = str(sr["trade_date"])
+        val = round(float(sr["close_price"] or 0.0), 2)
+        if val <= 0:
+            continue
+        if prev_db_sec_val.get(sec_n) == val:
+            # Skip poisoned forward-filled duplicate unless confirmed by official NSE archive
+            if dt_str not in official_by_sec.get(sec_n, {}):
+                stale_dup_keys.append((dt_str, sec_n))
+                continue
+        db_sec_map.setdefault(sec_n, {})[dt_str] = val
+        prev_db_sec_val[sec_n] = val
 
     rows = []
-
     for sector_name, ticker in SECTOR_TICKERS.items():
-        if ticker not in closes.columns:
+        sec_by_date: dict[str, float] = dict(db_sec_map.get(sector_name, {}))
+        sec_official = official_by_sec.get(sector_name, {})
+        if ticker in yf_closes.columns:
+            yf_sec = _filter_yahoo_series(
+                yf_closes[ticker],
+                latest_date=latest_date,
+                official_for_sym=sec_official,
+                blocked_dates=blocked_yahoo_dates,
+            )
+            for dt_str, val in yf_sec.items():
+                if dt_str not in sec_by_date:
+                    sec_by_date[dt_str] = val
+        sec_by_date.update(sec_official)
+        if not sec_by_date:
             continue
-        sec_close = closes[ticker].dropna()
+
+        sec_close = pd.Series(sec_by_date, dtype=float).sort_index()
+        sec_close.index = pd.to_datetime(sec_close.index)
         aligned = pd.concat([sec_close, nifty], axis=1, join="inner")
         aligned.columns = ["sector", "bench"]
         if len(aligned) < 20:
@@ -1082,8 +1531,13 @@ def _sync_sector_rrg() -> int:
                 )
             )
 
-    if rows:
-        with get_connection() as conn:
+    with get_connection() as conn:
+        if stale_dup_keys:
+            conn.executemany(
+                "DELETE FROM sector_rrg WHERE trade_date = ? AND sector = ?",
+                stale_dup_keys,
+            )
+        if rows:
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO sector_rrg (
@@ -1218,10 +1672,13 @@ def _sync_index_weights(client: httpx.Client) -> int:
 
 
 def _sync_india_vix(
-    client: httpx.Client, target_date: date | None = None
+    client: httpx.Client,
+    target_date: date | None = None,
+    official_vix: dict[str, float] | None = None,
 ) -> tuple[float, float] | None:
     """Fetch India VIX 1Y history, latest close, 1D % change, and 1Y percentile."""
     now_iso = datetime.now(IST).isoformat()
+    official_map = official_vix or {}
     vix_map: dict[str, float] = {}
 
     try:
@@ -1231,15 +1688,22 @@ def _sync_india_vix(
         if not df.empty and "Close" in df:
             close_col = df["Close"]
             if isinstance(close_col, pd.DataFrame):
-                series = close_col.iloc[:, 0].dropna()
+                series = close_col.iloc[:, 0]
             else:
-                series = close_col.dropna()
-            for idx, val in series.items():
-                v = float(val)
-                if math.isfinite(v) and v > 0:
-                    vix_map[pd.Timestamp(idx).date().isoformat()] = round(v, 2)
+                series = close_col
+            vix_map.update(
+                _filter_yahoo_series(
+                    series,
+                    latest_date=target_date,
+                    official_for_sym=official_map,
+                )
+            )
     except Exception as exc:
         logger.warning("yfinance ^INDIAVIX 1Y download failed: %s", exc)
+
+    for dt_str, val in official_map.items():
+        if val > 0:
+            vix_map[dt_str] = round(float(val), 2)
 
     target_iso = target_date.isoformat() if target_date else None
     if not vix_map or (target_iso and target_iso not in vix_map):
@@ -1522,7 +1986,17 @@ def _run_full_sync_impl(
                     )
                     warnings.append("BSE F&O Bhavcopy unavailable")
 
-                spot_rows = _sync_index_spot_history(client, trading_dates)
+                official_index_closes, official_sector_closes = (
+                    _collect_official_nse_index_closes(
+                        client, trading_dates, latest_date, backfill_days=backfill_days
+                    )
+                )
+
+                spot_rows = _sync_index_spot_history(
+                    client,
+                    trading_dates,
+                    official_index_closes=official_index_closes,
+                )
                 if spot_rows > 0:
                     sources_succeeded.append("index_spot_history")
                 else:
@@ -1532,7 +2006,14 @@ def _run_full_sync_impl(
                 if wt_rows > 0:
                     sources_succeeded.append("index_weights")
 
-                vix_res = _sync_india_vix(client, target_date=latest_date)
+                official_vix = {
+                    dt_str: val
+                    for (dt_str, sym), val in official_index_closes.items()
+                    if sym == "INDIAVIX"
+                }
+                vix_res = _sync_india_vix(
+                    client, target_date=latest_date, official_vix=official_vix
+                )
                 if vix_res is not None:
                     sources_succeeded.append("india_vix")
                     logger.info(
@@ -1546,7 +2027,11 @@ def _run_full_sync_impl(
 
             _prune_old_eod_rows(keep_fo_days=max(5, backfill_days), keep_cash_days=35)
             prune_and_export_iv_history(keep_days=260)
-            rrg_rows = _sync_sector_rrg()
+            rrg_rows = _sync_sector_rrg(
+                official_index_closes=official_index_closes,
+                official_sector_closes=official_sector_closes,
+                latest_date=latest_date,
+            )
             if rrg_rows > 0:
                 sources_succeeded.append("sector_rrg")
             else:
